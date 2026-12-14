@@ -34,6 +34,8 @@ def job_block(j: Job) -> str:
         lines.append(f"🛂 <i>{esc(j.visa[1:])}</i>")
     elif j.visa.startswith("-"):
         lines.append(f"⛔ 簽證：<i>{esc(j.visa[1:])}</i>")
+    if j.interest:
+        lines.append(f"💡 關注：{esc('、'.join(dict.fromkeys(j.interest)))}")
     if j.conflicts:
         lines.append(f"⚠️ 合作／競品衝突：{esc('、'.join(j.conflicts))}")
     if j.applied:

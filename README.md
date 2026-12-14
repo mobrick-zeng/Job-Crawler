@@ -3,7 +3,7 @@
 個人求職用的職缺通知 bot。從多個來源抓職缺，依條件過濾，用 Claude 依你的評分規則打分，再推送到 Telegram。
 
 - **每日日報**：來源包括 104、Cake、Indeed、LinkedIn（低頻爬取＋Job Alert 通知信）。
-- **官方職缺頁監看**：Lever／Greenhouse／Ashby，每隔幾小時檢查一次。有新職缺就即時通知；推過或已投遞的職缺下架時也會通知。
+- **官方職缺頁監看**：Lever／Greenhouse／Ashby／Workable／Oracle HCM，每隔幾小時檢查一次。有新職缺就即時通知；推過或已投遞的職缺下架時也會通知。
 - **兩條求職線**：主線是海外職缺（到班、混合、遠端都收），備案線是台灣到班職缺（有職級和年薪門檻）。
 - **標註**：🛂 內文提到提供簽證、⛔ 內文寫明不提供簽證、⚠️ 合作或競品衝突、📮 已投過。
 
@@ -58,6 +58,8 @@ cd ~/job-alert-bot
 | `/score 7` | 只推送幾分以上的職缺 |
 | `/watch list`、`/watch add https://jobs.lever.co/公司 [名稱]`、`/watch del 名稱` | 管理監看的官方職缺頁 |
 | `/watch filter add tokeniz`、`/watch hours 3` | 官方職缺頁的標題過濾字、檢查間隔 |
+| `/add_interested Acme`、`/add_interested 企業 範例銀行`、`/add_interested 方向 tokenized deposits` | 新增關注企業或方向。不指定時 bot 會出按鈕讓你選；企業會自動找 Lever／Greenhouse／Ashby／Workable 職缺頁，找到就出「加入監看」按鈕 |
+| `/interested`、`/interested del Acme` | 查看、刪除關注清單。符合的職缺標 💡，評分時酌量加分（最多 +1.5，硬條件不符仍是低分） |
 | `/check` | 立即檢查官方職缺頁 |
 | `/applied 網址 [備註]`、`/applied list`、`/applied del 網址` | 記錄已投遞的職缺 |
 | `/profile`、`/profile set`（換行後貼上內容）、`/profile undo` | 查看、更新、還原評分規則；也可以直接把 `.md` 或 `.txt` 檔傳給 bot。更新後會清除評分快取，還沒推送過的職缺用新規則重新評分 |
@@ -109,7 +111,7 @@ cd ~/job-alert-bot
 - **104 和 Cake 沒有公開 API**，用的是網站前端的介面，網站改版時可能失效。摘要最後會用 ⚠️ 標示。
 - **LinkedIn 和 Indeed 會阻擋資料中心 IP**，可能出現 429 或 403。單一來源失敗不影響其他來源。Job Alert 信這個管道不受影響。
 - **Job Alert 信的格式由 LinkedIn 決定。** 如果解析不到職缺，請把一封原始信件（Gmail 的「顯示原始郵件」）存成 `.eml` 交給開發者調整。
-- **官方職缺頁只支援 Lever、Greenhouse、Ashby。** 用 Workday 等系統的公司（例如多數銀行）無法監看，請改用 LinkedIn Job Alert。
+- **官方職缺頁支援 Lever、Greenhouse、Ashby、Workable、Oracle HCM。** Workday 會擋程式讀取（許多銀行都用），SuccessFactors 等其他系統也未支援，這些公司請改用 LinkedIn Job Alert。
 
 ## 開發
 

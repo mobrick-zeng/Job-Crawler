@@ -36,12 +36,14 @@ class Job:
     keyword: str = ""
     line: str = ""                          # main / backup；空字串 = 依地點判斷
     description: str = ""
+    ref: str = ""                           # 來源內部用（例：官網職缺讀內文用的 id）
     # 換算後（由 salary.normalize 填入）
     month_twd_min: Optional[float] = None
     month_twd_max: Optional[float] = None
     # 標註
     visa: str = ""                          # "+原句" 提供簽證 / "-原句" 不提供
     conflicts: list = field(default_factory=list)
+    interest: list = field(default_factory=list)   # 符合的關注企業／方向
     applied: str = ""                       # 已投過的日期
     # Claude 評分
     score: Optional[float] = None

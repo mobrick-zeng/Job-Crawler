@@ -125,6 +125,9 @@ def tag(j: Job, s: dict, applied: dict[str, str]) -> None:
             if m:
                 j.visa = "+" + _snippet(j.description, m)
     j.conflicts = [c for c in s["conflicts"] if _word_hit([c], j.company)]
+    it = s.get("interests") or {}
+    j.interest = [c for c in it.get("companies", []) if _word_hit([c], j.company)] + \
+                 [t for t in it.get("topics", []) if _word_hit([t], f"{j.title}\n{j.description}")]
     for key in (norm_url(j.url), merge_key(j)):
         if key and key in applied:
             j.applied = applied[key]
@@ -174,6 +177,7 @@ def merge(jobs: list[Job]) -> list[Job]:
                 if not kept.description and j.description:  # 例：LinkedIn 沒內文，借 Indeed 的
                     kept.description = j.description
                 kept.visa = kept.visa or j.visa
+                kept.interest = kept.interest or j.interest
                 kept.applied = kept.applied or j.applied
                 break
         else:

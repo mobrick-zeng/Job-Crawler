@@ -252,6 +252,78 @@ class AtsTest(unittest.TestCase):
         self.assertEqual(closed2, [("Co", "Product Lead, Digital Assets", "https://jobs.lever.co/co/a")])
 
 
+class AtsTypesTest(unittest.TestCase):
+    def test_parse_new_urls(self):
+        self.assertEqual(ats.parse_watch_arg("https://apply.workable.com/sampletrust/"), ("workable", "sampletrust"))
+        self.assertEqual(ats.parse_watch_arg(
+            "https://abcd.fa.em2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/bankCareers/jobs"),
+            ("oracle", "abcd.fa.em2.oraclecloud.com/bankCareers"))
+
+    def test_workable(self):
+        data = {"jobs": [{"title": "Product Manager, Custody", "shortcode": "AB12", "url": "https://apply.workable.com/x/j/AB12/",
+                          "city": "Hong Kong", "country": "Hong Kong", "telecommuting": False,
+                          "published_on": "2026-12-01", "description": "<p>Custody <b>platform</b></p>"}]}
+        with mock.patch.object(ats, "_get", return_value=data):
+            [j] = ats.fetch_board({"ats": "workable", "slug": "x", "name": "Sample Trust"})
+        self.assertEqual((j.uid, j.location, j.posted, j.description),
+                         ("ats:workable:x:AB12", "Hong Kong, Hong Kong", date(2026, 12, 1), "Custody platform"))
+
+    def test_oracle_list_and_details(self):
+        conn = db.connect()
+        entry = {"ats": "oracle", "slug": "h.oraclecloud.com/site1", "name": "Bank"}
+        s = settings(watch=[entry], watch_filter=["digital asset"])
+        listing = {"items": [{"TotalJobsCount": 2, "requisitionList": [
+            {"Id": "11", "Title": "VP, Digital Assets Product", "PrimaryLocation": "Dubai, United Arab Emirates",
+             "PostedDate": "2026-12-10", "WorkplaceType": "Hybrid", "secondaryLocations": []},
+            {"Id": "12", "Title": "Teller", "PrimaryLocation": "Dubai", "secondaryLocations": []}]}]}
+        detail = {"items": [{"ExternalDescriptionStr": "<p>Lead tokenization</p>"}]}
+        calls = []
+
+        def fake_get(url):
+            calls.append(url)
+            return detail if "Details" in url else listing
+        with mock.patch.object(ats, "_get", fake_get):
+            new, errs, _ = ats.check(s, conn, include_first=True)
+        self.assertEqual(errs, [])
+        [j] = new
+        self.assertEqual((j.title, j.remote, j.description), ("VP, Digital Assets Product", "hybrid", "Lead tokenization"))
+        self.assertTrue(j.url.endswith("/sites/site1/job/11"))
+        self.assertEqual(sum("Details" in u for u in calls), 1)  # 只讀相關職缺的內文
+
+    def test_find_board(self):
+        class R:
+            def __init__(self, ok, data):
+                self.ok, self._d = ok, data
+
+            def json(self):
+                return self._d
+
+        def fake(url, **kw):
+            return R(True, {"jobs": [1, 2]}) if "greenhouse" in url and "/sampletrust/" in url else R(False, {})
+        with mock.patch.object(ats.requests, "get", fake):
+            self.assertEqual(ats.find_board("Sample Trust"), ("greenhouse", "sampletrust", 2))
+            self.assertIsNone(ats.find_board("Nobody Here"))
+
+
+class InterestTest(unittest.TestCase):
+    def test_tag_and_summary(self):
+        s = settings(interests={"companies": ["Acme"], "topics": ["tokenized deposits"]})
+        j = job(company="Acme Bank PJSC", title="Product Lead", description="Build tokenized deposits rails", line="main")
+        process.tag(j, s, {})
+        self.assertEqual(j.interest, ["Acme", "tokenized deposits"])
+        self.assertIn("💡 關注：Acme、tokenized deposits", summary.job_block(j))
+
+    def test_scoring_prompt_includes_interests(self):
+        Path(os.environ["PROFILE_PATH"]).write_text("profile", encoding="utf-8")
+        try:
+            text = scoring._system({"companies": ["Example Bank"], "topics": []})[0]["text"]
+            self.assertIn("</interests>", text)
+            self.assertIn("Example Bank", text)
+            self.assertNotIn("</interests>", scoring._system({})[0]["text"])
+        finally:
+            Path(os.environ["PROFILE_PATH"]).unlink()
+
+
 class RetentionTest(unittest.TestCase):
     def test_open_ats_job_survives_prune(self):
         import time as _t
@@ -404,6 +476,27 @@ class BotTest(unittest.TestCase):
         self.assertEqual(s["watch"][-1], {"ats": "lever", "slug": "certik", "name": "CertiK"})
         self.b.handle("42", "/applied https://jobs.lever.co/certik/abc CertiK Lead PM")
         self.assertEqual(db.list_applied(self.b.conn)[0][2], "CertiK Lead PM")
+
+    def test_add_interested(self):
+        b = self.bot_mod
+        with mock.patch.object(b, "find_board", return_value=("greenhouse", "acme", 5)), \
+             mock.patch.object(b.telegram, "call", return_value={}):
+            self.b.handle("42", "/add_interested 方向 tokenized deposits, RWA")
+            self.b.handle("42", "/add_interested Acme")
+            self.assertIn("企業還是方向", self.sent[-1])
+            key = list(db.kv_get(self.b.conn, "interest_pending").keys())[-1]
+            cq = {"id": "1", "data": f"int:c:{key}", "message": {"chat": {"id": 42}, "message_id": 9}}
+            self.b.handle_callback(cq)
+            self.assertIn("加入官網監看", self.sent[-1])
+            wkey = list(db.kv_get(self.b.conn, "watch_suggest").keys())[-1]
+            self.b.handle_callback({"id": "2", "data": f"iw:{wkey}", "message": cq["message"]})
+            self.b.handle_callback(cq)  # 按第二次：已失效
+            self.assertIn("失效", self.sent[-1])
+        s = db.load_settings(self.b.conn)
+        self.assertEqual(s["interests"], {"companies": ["Acme"], "topics": ["tokenized deposits", "RWA"]})
+        self.assertIn({"ats": "greenhouse", "slug": "acme", "name": "Acme"}, s["watch"])
+        self.b.handle("42", "/interested del RWA")
+        self.assertNotIn("RWA", db.load_settings(self.b.conn)["interests"]["topics"])
 
     def test_profile_commands(self):
         prof = Path(os.environ["PROFILE_PATH"])

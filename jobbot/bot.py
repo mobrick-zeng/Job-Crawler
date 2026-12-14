@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from . import config, db, process, scoring, telegram
 from .sources import LABELS, SOURCES
-from .sources.ats import fetch_board, parse_watch_arg
+from .sources.ats import LABELS as ATS_LABELS, fetch_board, find_board, parse_watch_arg
 from .telegram import esc
 
 log = logging.getLogger("jobbot.bot")
@@ -36,6 +36,11 @@ HELP = """<b>職缺通知 bot</b>
 /watch list　/watch add https://jobs.lever.co/certik
 /watch del certik　/watch filter add tokeniz　/watch hours 3
 /check — 立即檢查官方職缺頁
+（支援 Lever、Greenhouse、Ashby、Workable、Oracle HCM 職缺頁網址，後面可加顯示名稱）
+<b>關注企業／方向</b>（標 💡，評分時酌量加分）
+/add_interested Acme — 選擇是企業還是方向；企業會自動找官網職缺頁
+/add_interested 企業 範例銀行, Acme　/add_interested 方向 tokenized deposits
+/interested — 查看　/interested del Acme
 <b>已投遞</b> /applied 職缺網址 [備註]　/applied list　/applied del 網址
 <b>推送紀錄</b>（保留一年）
 /history — 最近 20 筆　/history custody — 搜尋職稱／公司／地點
@@ -52,6 +57,7 @@ COMMANDS = [
     ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區"),
     ("salary", "年薪門檻"), ("level", "備案線職級字"), ("exclude", "排除字"), ("conflict", "衝突標註"),
     ("score", "評分門檻"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
+    ("add_interested", "新增關注企業／方向"), ("interested", "關注清單：查看／刪除"),
     ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"),
 ]
@@ -142,6 +148,8 @@ class Bot:
             f"　職級字：{esc('、'.join(s['backup']['levels']))}\n"
             f"排除字：{esc('、'.join(s['exclude']) or '無')}\n"
             f"衝突標註：{esc('、'.join(s['conflicts']) or '無')}\n"
+            f"關注企業：{esc('、'.join(s['interests']['companies']) or '無')}　"
+            f"關注方向：{esc('、'.join(s['interests']['topics']) or '無')}\n"
             f"沒寫薪資：{'列出' if s['include_unknown_salary'] else '不列出'}　評分：{score}\n"
             f"來源：{srcs}\n"
             f"官方職缺頁（每 {s['watch_hours']} 小時）：{esc(watch)}\n"
@@ -210,14 +218,15 @@ class Bot:
             target, _, name = rest.strip().partition(" ")
             parsed = parse_watch_arg(target if target.startswith("http") else rest)
             if not parsed:
-                return ("看不懂這個網址。支援：jobs.lever.co/…、job-boards.greenhouse.io/…、jobs.ashbyhq.com/…，"
+                return ("看不懂這個網址。支援：jobs.lever.co/…、job-boards.greenhouse.io/…、jobs.ashbyhq.com/…、"
+                        "apply.workable.com/…、…oraclecloud.com/hcmUI/CandidateExperience/…/sites/…，"
                         "或「/watch add lever certik」")
             ats, slug = parsed
             if target.startswith("http"):
                 name = name.strip()
             else:
                 name = " ".join(rest.split()[2:])
-            entry = {"ats": ats, "slug": slug, "name": name or slug}
+            entry = {"ats": ats, "slug": slug, "name": name or slug.split("/")[-1]}
             try:
                 jobs = fetch_board(entry)
             except Exception as e:  # noqa: BLE001
@@ -265,6 +274,81 @@ class Bot:
         return "已記錄。之後這個職缺再出現會標「已投過」，下架時也會通知你。"
 
     # ---------- 推送紀錄 ----------
+    # ---------- 關注企業／方向 ----------
+    def interests_text(self) -> str:
+        it = self.s["interests"]
+        return ("<b>關注清單</b>\n"
+                f"🏢 企業：{esc('、'.join(it['companies']) or '（無）')}\n"
+                f"🧭 方向：{esc('、'.join(it['topics']) or '（無）')}\n"
+                "符合的職缺會標 💡，評分時酌量加分（硬條件不符仍是低分）")
+
+    def add_interests(self, kind: str, items: list[str]) -> list[str]:
+        s = self.s
+        lst = s["interests"]["companies" if kind == "c" else "topics"]
+        added = [x for x in items if x.lower() not in (y.lower() for y in lst)]
+        lst.extend(added)
+        self.save(s)
+        return added
+
+    def suggest_watch(self, chat_id, company: str):
+        """替關注企業找官網職缺頁，找到就給「加入監看」按鈕。"""
+        if any(company.lower() in ((w.get("name") or "").lower(), w["slug"].lower()) for w in self.s["watch"]):
+            return
+        found = find_board(company)
+        if not found:
+            return telegram.send(
+                f"找不到 {esc(company)} 的公開職缺頁（Lever／Greenhouse／Ashby／Workable）。\n"
+                "• 有職缺頁網址的話：/watch add 網址 名稱\n"
+                "• 或在 LinkedIn 對這家公司設定 Job Alert，日報會一起收進來", chat_id)
+        ats, slug, n = found
+        pend = db.kv_get(self.conn, "watch_suggest", {}) or {}
+        key = str(int(time.time() * 1000) % 10**9)
+        pend = dict(list(pend.items())[-20:])
+        pend[key] = {"ats": ats, "slug": slug, "name": company}
+        db.kv_set(self.conn, "watch_suggest", pend)
+        telegram.send(f"找到 {esc(company)} 的 {ATS_LABELS.get(ats, ats)} 職缺頁（{n} 個職缺），要加入官網監看嗎？", chat_id,
+                      reply_markup={"inline_keyboard": [[{"text": "➕ 加入監看", "callback_data": f"iw:{key}"}]]})
+
+    def cmd_add_interested(self, chat_id, arg: str):
+        m = re.match(r"(企業|公司|company|方向|topic)\s+(.+)", arg, re.I | re.S)
+        if m:
+            kind = "c" if m.group(1).lower() in ("企業", "公司", "company") else "t"
+            items = split_list(m.group(2))
+            added = self.add_interests(kind, items)
+            telegram.send(f"已加入：{esc('、'.join(added) or '（都已在清單中）')}\n\n" + self.interests_text(), chat_id)
+            if kind == "c":
+                for c in added:
+                    self.suggest_watch(chat_id, c)
+            return None
+        items = split_list(arg)
+        if not items:
+            return telegram.send("用法：/add_interested Acme（會問你是企業還是方向）\n"
+                                 "或 /add_interested 企業 範例銀行, Acme　/add_interested 方向 tokenized deposits", chat_id)
+        pend = db.kv_get(self.conn, "interest_pending", {}) or {}
+        key = str(int(time.time() * 1000) % 10**9)
+        pend = dict(list(pend.items())[-20:])
+        pend[key] = items
+        db.kv_set(self.conn, "interest_pending", pend)
+        kb = {"inline_keyboard": [[{"text": "🏢 企業", "callback_data": f"int:c:{key}"},
+                                   {"text": "🧭 方向", "callback_data": f"int:t:{key}"}]]}
+        return telegram.send(f"「{esc('、'.join(items))}」是企業還是方向？", chat_id, reply_markup=kb)
+
+    def cmd_interested(self, arg: str) -> str:
+        sub, _, rest = arg.partition(" ")
+        if sub.lower() in ("del", "rm", "remove") and rest.strip():
+            low = {x.lower() for x in split_list(rest)}
+            s = self.s
+            for k in ("companies", "topics"):
+                s["interests"][k] = [x for x in s["interests"][k] if x.lower() not in low]
+            self.save(s)
+        elif sub.lower() == "clear":
+            s = self.s
+            s["interests"] = {"companies": [], "topics": []}
+            self.save(s)
+        elif sub:
+            return "用法：/interested　/interested del Acme　/interested clear"
+        return self.interests_text()
+
     def cmd_history(self, chat_id, arg: str):
         query = arg.strip()
         rows = db.search_history(self.conn, query, 20)
@@ -371,6 +455,10 @@ class Bot:
             return self.cmd_profile(chat_id, arg)
         if cmd == "history":
             return self.cmd_history(chat_id, arg)
+        if cmd in ("add_interested", "addinterested", "interest"):
+            return self.cmd_add_interested(chat_id, arg)
+        if cmd == "interested":
+            return reply(self.cmd_interested(arg))
         if cmd == "score":
             try:
                 v = float(arg)
@@ -420,7 +508,45 @@ class Bot:
     def handle_callback(self, cq: dict):
         kind, _, val = (cq.get("data") or "").partition(":")
         msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
         kb = None
+        if kind == "int":
+            telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
+            which, _, key = val.partition(":")
+            pend = db.kv_get(self.conn, "interest_pending", {}) or {}
+            items = pend.pop(key, None)
+            db.kv_set(self.conn, "interest_pending", pend)
+            if not items or which not in ("c", "t"):
+                return telegram.send("這個按鈕已失效，請重新輸入 /add_interested", chat_id)
+            added = self.add_interests(which, items)
+            label = "企業" if which == "c" else "方向"
+            try:
+                telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"],
+                              text=f"已加入關注{label}：{esc('、'.join(added) or '（都已在清單中）')}", parse_mode="HTML")
+            except RuntimeError:
+                pass
+            if which == "c":
+                for c in added:
+                    self.suggest_watch(chat_id, c)
+            return None
+        if kind == "iw":
+            telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
+            pend = db.kv_get(self.conn, "watch_suggest", {}) or {}
+            entry = pend.pop(val, None)
+            db.kv_set(self.conn, "watch_suggest", pend)
+            if not entry:
+                return telegram.send("這個按鈕已失效", chat_id)
+            s = self.s
+            if not any(w["ats"] == entry["ats"] and w["slug"].lower() == entry["slug"].lower() for w in s["watch"]):
+                s["watch"].append(entry)
+                self.save(s)
+            try:
+                telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"],
+                              text=f"✅ 已加入官網監看：{esc(entry['name'])}（{ATS_LABELS.get(entry['ats'], entry['ats'])}）。"
+                                   "下次 /check 或排程時檢查。", parse_mode="HTML")
+            except RuntimeError:
+                pass
+            return None
         if kind == "src" and val in SOURCES:
             s = self.s
             s["sources"][val] = not s["sources"].get(val, True)

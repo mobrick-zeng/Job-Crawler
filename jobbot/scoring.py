@@ -21,7 +21,8 @@ INSTRUCTIONS = """你是一位求職顧問，負責替下方 <profile> 描述的
 - 硬條件明顯不符時直接給 3 分以下。
 - 只有職稱與公司、沒有內文時，依已知資訊保守評分，reason 開頭寫「僅依標題」。
 - reason 用繁體中文，40 字以內，寫出最關鍵的符合點或扣分點，不要重複職稱。
-- 每個輸入的 id 都必須回傳一筆結果。"""
+- 每個輸入的 id 都必須回傳一筆結果。
+- 若有 <interests>，那是求職者特別關注的企業與方向：符合者可酌量加分（最多 +1.5），但硬條件不符時仍照規則給低分。"""
 
 SCHEMA = {
     "type": "object",
@@ -62,11 +63,17 @@ def _payload(j: Job) -> dict:
     }
 
 
-def _system() -> list[dict]:
+def _system(interests: dict | None = None) -> list[dict]:
     profile = config.PROFILE_PATH.read_text(encoding="utf-8")
+    text = f"{INSTRUCTIONS}\n\n<profile>\n{profile}\n</profile>"
+    interests = interests or {}
+    if interests.get("companies") or interests.get("topics"):
+        text += ("\n\n<interests>\n"
+                 f"企業：{'、'.join(interests.get('companies', [])) or '（無）'}\n"
+                 f"方向：{'、'.join(interests.get('topics', [])) or '（無）'}\n</interests>")
     return [{
         "type": "text",
-        "text": f"{INSTRUCTIONS}\n\n<profile>\n{profile}\n</profile>",
+        "text": text,
         "cache_control": {"type": "ephemeral"},
     }]
 
@@ -89,7 +96,7 @@ def score_jobs(jobs: list[Job], conn) -> tuple[int, str]:
         return 0, ""
 
     client = anthropic.Anthropic()
-    system = _system()
+    system = _system(db.load_settings(conn).get("interests"))
     done, err = 0, ""
     for i in range(0, len(todo), config.SCORE_BATCH):
         batch = todo[i: i + config.SCORE_BATCH]

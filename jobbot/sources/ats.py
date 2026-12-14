@@ -1,4 +1,4 @@
-"""官方招募系統監看：Lever / Greenhouse / Ashby 的公開職缺 API。
+"""官方招募系統監看：Lever / Greenhouse / Ashby / Workable / Oracle HCM 的公開職缺 API。
 
 - 每隔 watch_hours 小時檢查一次，新職缺（標題符合 watch_filter）即時通知
 - 推播過或已投遞的職缺從列表消失時，通知「已下架」
@@ -20,15 +20,24 @@ API = {
     "lever": "https://api.lever.co/v0/postings/{slug}?mode=json",
     "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true",
+    "workable": "https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true",
+    # Oracle HCM（銀行常用）：slug = 主機/站點，例 xxxx.fa.em2.oraclecloud.com/siteName
+    "oracle": "https://{host}/hcmRestApi/resources/latest/",
 }
+ORACLE_PAGE = 25
+ORACLE_MAX_PAGES = 40
+DETAIL_PER_RUN = 40  # 列表沒有內文的系統，每家每次最多讀幾筆內文；沒讀到的下次再處理
 URL_PATTERNS = [
     ("lever", re.compile(r"jobs\.lever\.co/([^/?#]+)", re.I)),
     ("lever", re.compile(r"api\.lever\.co/v0/postings/([^/?#]+)", re.I)),
     ("greenhouse", re.compile(r"(?:job-boards|boards)(?:\.eu)?\.greenhouse\.io/(?:embed/job_board\?for=)?([^/?#&]+)", re.I)),
     ("greenhouse", re.compile(r"boards-api\.greenhouse\.io/v1/boards/([^/?#]+)", re.I)),
     ("ashby", re.compile(r"jobs\.ashbyhq\.com/([^/?#]+)", re.I)),
+    ("workable", re.compile(r"apply\.workable\.com/(?:api/v1/widget/accounts/)?([^/?#]+)", re.I)),
+    ("workable", re.compile(r"([a-z0-9-]+)\.workable\.com", re.I)),
+    ("oracle", re.compile(r"([a-z0-9.-]+\.oraclecloud\.com)/hcmUI/CandidateExperience/[a-z_-]+/sites/([^/?#]+)", re.I)),
 ]
-LABELS = {"lever": "Lever", "greenhouse": "Greenhouse", "ashby": "Ashby"}
+LABELS = {"lever": "Lever", "greenhouse": "Greenhouse", "ashby": "Ashby", "workable": "Workable", "oracle": "Oracle HCM"}
 LEVER_INTERVAL = {"per-year-salary": "yearly", "per-month-salary": "monthly",
                   "per-hour-wage": "hourly", "per-day-wage": "daily", "per-week-salary": "weekly"}
 WORKPLACE = {"remote": "full", "hybrid": "hybrid", "onsite": "onsite", "on-site": "onsite"}
@@ -40,8 +49,8 @@ def parse_watch_arg(text: str) -> tuple[str, str] | None:
     text = text.strip()
     for ats, pat in URL_PATTERNS:
         m = pat.search(text)
-        if m:
-            return ats, m.group(1)
+        if m and m.group(1).lower() not in ("apply", "www", "jobs"):
+            return ats, "/".join(m.groups())
     parts = text.split()
     if len(parts) >= 2 and parts[0].lower() in API:
         return parts[0].lower(), parts[1]
@@ -81,8 +90,55 @@ def _get(url: str):
     return r.json()
 
 
+def _oracle_list(entry: dict) -> list[Job]:
+    """只讀列表；內文由 oracle_details 另外補。"""
+    host, site = entry["slug"].split("/", 1)
+    board = f"oracle:{entry['slug']}"
+    name = entry.get("name") or site
+    out, total = [], None
+    for page in range(ORACLE_MAX_PAGES):
+        url = (API["oracle"].format(host=host) + "recruitingCEJobRequisitions?onlyData=true"
+               "&expand=requisitionList.secondaryLocations"
+               f"&finder=findReqs;siteNumber={site},limit={ORACLE_PAGE},offset={page * ORACLE_PAGE},"
+               "sortBy=POSTING_DATES_DESC")
+        items = _get(url).get("items") or [{}]
+        total = total if total is not None else (items[0].get("TotalJobsCount") or 0)
+        reqs = items[0].get("requisitionList") or []
+        for p in reqs:
+            locs = [p.get("PrimaryLocation") or ""] + [x.get("Name", "") for x in p.get("secondaryLocations") or []]
+            out.append(Job(
+                source="ats", source_id=f"{board}:{p['Id']}", title=(p.get("Title") or "").strip(),
+                company=name, url=f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}/job/{p['Id']}",
+                location=" / ".join(dict.fromkeys(x for x in locs if x))[:120],
+                remote=_remote_from_text(p.get("WorkplaceType") or ""), posted=_date(p.get("PostedDate")),
+                ref=str(p["Id"]),
+            ))
+        if not reqs or (page + 1) * ORACLE_PAGE >= total:
+            break
+        time.sleep(0.5)
+    return out
+
+
+def oracle_details(entry: dict, jobs: list[Job]) -> None:
+    host, site = entry["slug"].split("/", 1)
+    for i, j in enumerate(jobs):
+        if i:
+            time.sleep(0.5)
+        url = (API["oracle"].format(host=host) + "recruitingCEJobRequisitionDetails?expand=all&onlyData=true"
+               f'&finder=ById;Id="{j.ref}",siteNumber={site}')
+        d = (_get(url).get("items") or [{}])[0]
+        parts = [d.get(k) or "" for k in ("ExternalDescriptionStr", "ExternalResponsibilitiesStr",
+                                          "ExternalQualificationsStr")]
+        j.description = _html_to_text("\n".join(parts))[:6000] or "（無內文）"
+
+
+DETAILS = {"oracle": oracle_details}
+
+
 def fetch_board(entry: dict) -> list[Job]:
     ats, slug = entry["ats"], entry["slug"]
+    if ats == "oracle":
+        return _oracle_list(entry)
     name = entry.get("name") or slug
     board = f"{ats}:{slug}"
     data = _get(API[ats].format(slug=slug))
@@ -135,7 +191,48 @@ def fetch_board(entry: dict) -> list[Job]:
                 remote=wt or "unknown", salary_note=comp,
                 posted=_date(p.get("publishedAt")), description=(p.get("descriptionPlain") or "")[:6000],
             ))
+    elif ats == "workable":
+        for p in data.get("jobs", []):
+            loc = ", ".join(x for x in (p.get("city"), p.get("country")) if x)
+            if not loc and p.get("locations"):
+                loc = " / ".join(", ".join(x for x in (l.get("city"), l.get("country")) if x)
+                                 for l in p["locations"] if isinstance(l, dict))
+            out.append(Job(
+                source="ats", source_id=f"{board}:{p.get('shortcode') or p.get('id')}",
+                title=(p.get("title") or "").strip(), company=name,
+                url=p.get("url") or p.get("shortlink") or f"https://apply.workable.com/{slug}/j/{p.get('shortcode')}/",
+                location=loc[:120], remote="full" if p.get("telecommuting") else _remote_from_text(loc),
+                posted=_date(p.get("published_on") or p.get("created_at")),
+                description=_html_to_text(p.get("description") or "")[:6000],
+            ))
     return out
+
+
+_PROBE = {
+    "lever": ("https://api.lever.co/v0/postings/{slug}?mode=json&limit=200", lambda d: len(d)),
+    "greenhouse": ("https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", lambda d: len(d.get("jobs", []))),
+    "ashby": ("https://api.ashbyhq.com/posting-api/job-board/{slug}", lambda d: len(d.get("jobs", []))),
+    "workable": ("https://apply.workable.com/api/v1/widget/accounts/{slug}", lambda d: len(d.get("jobs", []))),
+}
+
+
+def find_board(company: str) -> tuple[str, str, int] | None:
+    """用公司名猜 Lever / Greenhouse / Ashby / Workable 的代號，找到有職缺的就回傳 (ats, slug, 職缺數)。"""
+    words = re.findall(r"[a-z0-9]+", company.lower())
+    if not words:
+        return None
+    slugs = list(dict.fromkeys(["".join(words), "-".join(words)]))
+    for ats, (url, count) in _PROBE.items():
+        for slug in slugs:
+            try:
+                r = requests.get(url.format(slug=slug), timeout=10,
+                                 headers={"User-Agent": config.BOT_UA, "Accept": "application/json"})
+                n = count(r.json()) if r.ok else 0
+            except (requests.RequestException, ValueError, AttributeError):
+                n = 0
+            if n:
+                return ats, slug, n
+    return None
 
 
 def relevant(job: Job, words: list[str]) -> bool:
@@ -161,7 +258,16 @@ def check(settings: dict, conn, dry: bool = False, include_first: bool = True):
         rel = [j for j in all_jobs if relevant(j, settings["watch_filter"])]
         first = conn.execute("SELECT 1 FROM ats_jobs WHERE board=? LIMIT 1", (board,)).fetchone() is None
         if include_first or not first:
-            new_jobs.extend(rel)
+            if entry["ats"] in DETAILS:
+                # 列表沒有內文：只替還沒通知過的讀內文，一次最多 DETAIL_PER_RUN 筆，其餘下次再處理
+                todo = [j for j in rel if dry or not db.is_seen(conn, [j.uid])][:DETAIL_PER_RUN]
+                try:
+                    DETAILS[entry["ats"]](entry, todo)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"{entry.get('name') or entry['slug']} 內文：{type(e).__name__}: {str(e)[:100]}")
+                new_jobs.extend(j for j in todo if j.description)
+            else:
+                new_jobs.extend(rel)
         if dry:
             continue
         conn.executemany(

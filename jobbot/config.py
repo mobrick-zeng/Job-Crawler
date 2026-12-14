@@ -70,6 +70,7 @@ DEFAULT_SETTINGS = {
     },
     "exclude": [],          # 標題或公司含這些字就排除（例如現有客戶）
     "conflicts": [],        # 合作或競品廠商：不排除，只標註
+    "interests": {"companies": [], "topics": []},  # 關注的企業與方向：標 💡，評分時酌量加分
     "include_unknown_salary": True,
     "score_min": 7.0,
     "sources": {"104": True, "cake": True, "indeed": True, "linkedin": True, "linkedin_email": True},

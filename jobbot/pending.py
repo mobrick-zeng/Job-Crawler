@@ -21,7 +21,7 @@ _FIELDS = {f.name for f in dataclasses.fields(Job)}
 def _dump(j: Job) -> dict:
     d = dataclasses.asdict(j)
     d["posted"] = j.posted.isoformat() if j.posted else None
-    for k in ("score", "reason", "basis", "visa", "conflicts", "applied", "also", "dup_keys"):
+    for k in ("score", "reason", "basis", "visa", "conflicts", "interest", "applied", "also", "dup_keys"):
         d.pop(k, None)
     return d
 
