@@ -9,6 +9,7 @@ import html as htmllib
 import re
 import time
 from datetime import datetime
+from urllib.parse import unquote
 
 import requests
 
@@ -21,7 +22,7 @@ API = {
     "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true",
     "workable": "https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true",
-    # Oracle HCM（銀行常用）：slug = 主機/站點，例 xxxx.fa.em2.oraclecloud.com/siteName
+    # Oracle HCM（銀行常用）：slug = 主機/站點[?地點]，例 xxxx.fa.em2.oraclecloud.com/siteName?location=Taiwan
     "oracle": "https://{host}/hcmRestApi/resources/latest/",
 }
 ORACLE_PAGE = 25
@@ -44,13 +45,30 @@ WORKPLACE = {"remote": "full", "hybrid": "hybrid", "onsite": "onsite", "on-site"
 _TAG = re.compile(r"<[^>]+>")
 
 
+_ORACLE_LOC = re.compile(r"[?&](locationId|location)=([^&#\s]+)", re.I)
+
+
+def _oracle_loc_suffix(text: str) -> str:
+    """Oracle 職缺頁先選國家後，網址會帶 location=…&locationId=…。
+    優先用地點名稱：看得懂，而且程式會再依名稱過濾一次；沒有名稱才用 ID。"""
+    found = {k.lower(): v for k, v in _ORACLE_LOC.findall(text)}
+    if found.get("location"):
+        return f"?location={unquote(found['location'].replace('+', ' ')).strip()}"
+    if found.get("locationid", "").isdigit():
+        return f"?locationId={found['locationid']}"
+    return ""
+
+
 def parse_watch_arg(text: str) -> tuple[str, str] | None:
     """接受網址（jobs.lever.co/certik）或「lever certik」。"""
     text = text.strip()
     for ats, pat in URL_PATTERNS:
         m = pat.search(text)
         if m and m.group(1).lower() not in ("apply", "www", "jobs"):
-            return ats, "/".join(m.groups())
+            slug = "/".join(m.groups())
+            if ats == "oracle":
+                slug += _oracle_loc_suffix(text)
+            return ats, slug
     parts = text.split()
     if len(parts) >= 2 and parts[0].lower() in API:
         return parts[0].lower(), parts[1]
@@ -90,16 +108,28 @@ def _get(url: str):
     return r.json()
 
 
+def _oracle_parts(slug: str) -> tuple[str, str, str, str]:
+    """回傳 (主機, 站點, finder 篩選片段, 地點名稱)。"""
+    host, _, rest = slug.partition("/")
+    site, _, query = rest.partition("?")
+    key, _, val = query.partition("=")
+    if key == "locationId" and val.isdigit():
+        return host, site, f"locationId={val},", ""
+    if key == "location" and val:
+        return host, site, f'location="{val}",', val
+    return host, site, "", ""
+
+
 def _oracle_list(entry: dict) -> list[Job]:
     """只讀列表；內文由 oracle_details 另外補。"""
-    host, site = entry["slug"].split("/", 1)
+    host, site, filt, loc_name = _oracle_parts(entry["slug"])
     board = f"oracle:{entry['slug']}"
     name = entry.get("name") or site
     out, total = [], None
     for page in range(ORACLE_MAX_PAGES):
         url = (API["oracle"].format(host=host) + "recruitingCEJobRequisitions?onlyData=true"
                "&expand=requisitionList.secondaryLocations"
-               f"&finder=findReqs;siteNumber={site},limit={ORACLE_PAGE},offset={page * ORACLE_PAGE},"
+               f"&finder=findReqs;siteNumber={site},{filt}limit={ORACLE_PAGE},offset={page * ORACLE_PAGE},"
                "sortBy=POSTING_DATES_DESC")
         items = _get(url).get("items") or [{}]
         total = total if total is not None else (items[0].get("TotalJobsCount") or 0)
@@ -116,11 +146,14 @@ def _oracle_list(entry: dict) -> list[Job]:
         if not reqs or (page + 1) * ORACLE_PAGE >= total:
             break
         time.sleep(0.5)
+    if loc_name:
+        # 對不到的地點名稱會被 Oracle 靜默忽略而回傳全部職缺，所以再過濾一次
+        out = [j for j in out if loc_name.lower() in j.location.lower()]
     return out
 
 
 def oracle_details(entry: dict, jobs: list[Job]) -> None:
-    host, site = entry["slug"].split("/", 1)
+    host, site, _, _ = _oracle_parts(entry["slug"])
     for i, j in enumerate(jobs):
         if i:
             time.sleep(0.5)

@@ -226,7 +226,7 @@ class Bot:
                 name = name.strip()
             else:
                 name = " ".join(rest.split()[2:])
-            entry = {"ats": ats, "slug": slug, "name": name or slug.split("/")[-1]}
+            entry = {"ats": ats, "slug": slug, "name": name or slug.split("?")[0].split("/")[-1]}
             try:
                 jobs = fetch_board(entry)
             except Exception as e:  # noqa: BLE001

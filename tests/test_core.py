@@ -258,6 +258,31 @@ class AtsTypesTest(unittest.TestCase):
         self.assertEqual(ats.parse_watch_arg(
             "https://abcd.fa.em2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/bankCareers/jobs"),
             ("oracle", "abcd.fa.em2.oraclecloud.com/bankCareers"))
+        self.assertEqual(ats.parse_watch_arg(
+            "https://abcd.fa.em2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/bankCareers/jobs"
+            "?location=Hong+Kong&locationId=123&locationLevel=country"),
+            ("oracle", "abcd.fa.em2.oraclecloud.com/bankCareers?location=Hong Kong"))
+        self.assertEqual(ats.parse_watch_arg(
+            "https://abcd.fa.em2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/bankCareers/jobs?locationId=123"),
+            ("oracle", "abcd.fa.em2.oraclecloud.com/bankCareers?locationId=123"))
+
+    def test_oracle_location_filter(self):
+        # Oracle 對不到的地點名稱會靜默回傳全部職缺，程式要再依名稱過濾
+        listing = {"items": [{"TotalJobsCount": 2, "requisitionList": [
+            {"Id": "1", "Title": "A", "PrimaryLocation": "Taipei, Taiwan", "secondaryLocations": []},
+            {"Id": "2", "Title": "B", "PrimaryLocation": "Mumbai, India", "secondaryLocations": []}]}]}
+        calls = []
+
+        def fake_get(url):
+            calls.append(url)
+            return listing
+        with mock.patch.object(ats, "_get", fake_get):
+            jobs = ats.fetch_board({"ats": "oracle", "slug": "h.oraclecloud.com/s1?location=Taiwan", "name": "Bank"})
+            ats.fetch_board({"ats": "oracle", "slug": "h.oraclecloud.com/s1?locationId=99", "name": "Bank"})
+        self.assertEqual([j.location for j in jobs], ["Taipei, Taiwan"])
+        self.assertIn('siteNumber=s1,location="Taiwan",limit=', calls[0])
+        self.assertIn("siteNumber=s1,locationId=99,limit=", calls[1])
+        self.assertTrue(jobs[0].url.endswith("/sites/s1/job/1"))
 
     def test_workable(self):
         data = {"jobs": [{"title": "Product Manager, Custody", "shortcode": "AB12", "url": "https://apply.workable.com/x/j/AB12/",

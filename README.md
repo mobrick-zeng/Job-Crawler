@@ -112,6 +112,7 @@ cd ~/job-alert-bot
 - **LinkedIn 和 Indeed 會阻擋資料中心 IP**，可能出現 429 或 403。單一來源失敗不影響其他來源。Job Alert 信這個管道不受影響。
 - **Job Alert 信的格式由 LinkedIn 決定。** 如果解析不到職缺，請把一封原始信件（Gmail 的「顯示原始郵件」）存成 `.eml` 交給開發者調整。
 - **官方職缺頁支援 Lever、Greenhouse、Ashby、Workable、Oracle HCM。** Workday 會擋程式讀取（許多銀行都用），SuccessFactors 等其他系統也未支援，這些公司請改用 LinkedIn Job Alert。
+- **Oracle HCM 的大公司請先篩地點。** 全球職缺上千筆的公司，請先在它的職缺頁選好國家（例如 Taiwan），再把網址貼給 `/watch add`。網址裡的 `location=` 會一起保存，只抓該地點的職缺。
 
 ## 開發
 
