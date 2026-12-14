@@ -12,6 +12,7 @@ import re
 import time
 from datetime import date, datetime
 
+from .. import config
 from ..models import Job
 
 HYBRID_RE = re.compile(r"hybrid|混合|部分遠端", re.I)
@@ -97,11 +98,26 @@ def queries(settings: dict):
         yield kw, HOME, False, "backup"
 
 
+def _search(scrape_jobs, kwargs):
+    """執行一次查詢，回傳 (DataFrame 或 None, 錯誤訊息列表)。"""
+    try:
+        df = scrape_jobs(**kwargs)
+    except Exception as e:  # noqa: BLE001
+        return None, [str(e)[:120]]
+    # JobSpy 1.5+ 不丟例外，而是把錯誤放在 df.attrs
+    return df, [str(err)[:120] for err in (getattr(df, "attrs", {}) or {}).get("errors", {}).values()]
+
+
+def _is_429(errs: list[str]) -> bool:
+    return any("429" in e for e in errs)
+
+
 def _collect(site: str, settings: dict):
     from jobspy import scrape_jobs  # 延遲載入（pandas 很吃記憶體）
 
     jobs: dict[str, Job] = {}
     errors: list[str] = []
+    consec, waited = 0, 0.0
     for i, (kw, region, remote, line) in enumerate(queries(settings)):
         if i:
             time.sleep(random.uniform(3, 7))
@@ -114,18 +130,29 @@ def _collect(site: str, settings: dict):
                 kwargs["is_remote"] = True
             else:
                 kwargs["hours_old"] = MAX_AGE_HOURS
-        try:
-            df = scrape_jobs(**kwargs)
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"{region}「{kw}」: {str(e)[:120]}")
-            continue
-        # JobSpy 1.5+ 不丟例外，而是把錯誤放在 df.attrs
-        for err in (getattr(df, "attrs", {}) or {}).get("errors", {}).values():
-            errors.append(f"{region}「{kw}」: {str(err)[:120]}")
-        for row in df.to_dict("records"):
-            j = _row_to_job(row, site, kw, line, remote)
-            if j:
-                jobs.setdefault(j.uid, j)
+        df, errs = _search(scrape_jobs, kwargs)
+        dfs = [df]
+        if site == "linkedin" and _is_429(errs) and waited + config.LINKEDIN_RETRY_WAIT <= config.LINKEDIN_BACKOFF_BUDGET:
+            # LinkedIn 的 429 是機率性的，等一下重試這個查詢一次（第一次拿到的部分結果也保留）
+            waited += config.LINKEDIN_RETRY_WAIT
+            time.sleep(config.LINKEDIN_RETRY_WAIT)
+            df, errs = _search(scrape_jobs, kwargs)
+            dfs.append(df)
+        if site == "linkedin" and _is_429(errs):
+            consec += 1
+        elif not errs:
+            consec = 0
+        errors += [f"{region}「{kw}」: {e}" for e in errs]
+        if site == "linkedin" and consec >= config.LINKEDIN_MAX_CONSEC_429:
+            errors.append(f"連續 {consec} 個查詢重試後仍被擋，其餘查詢這次略過")
+            break
+        for d in dfs:
+            if d is None:
+                continue
+            for row in d.to_dict("records"):
+                j = _row_to_job(row, site, kw, line, remote)
+                if j:
+                    jobs.setdefault(j.uid, j)
     return list(jobs.values()), errors
 
 

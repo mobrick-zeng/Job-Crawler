@@ -214,6 +214,62 @@ class ParserTest(unittest.TestCase):
         self.assertEqual((d["title"], d["company"], d["location"]), ("Head of Custody", "Zodia", "Singapore"))
         self.assertIn("Apply now", d["description"])
 
+    def test_linkedin_detail_backoff(self):
+        # 依你在 OCI 的實測：429 是逐筆、機率性的，重試常會成功，某筆被擋後面的照樣能讀
+        page = '<div class="show-more-less-html__markup">Body</div>'
+        script = {"1": [200], "2": [429, 200], "3": [429, 429], "4": [200]}
+        calls = []
+
+        def fake_get(self_, url, timeout=None):
+            jid = url.rsplit("/", 1)[-1]
+            calls.append(jid)
+            code = script[jid].pop(0)
+            return SimpleNamespace(status_code=code, text=page, headers={})
+        jobs = [job(source="linkedin", source_id=i, description="") for i in "1234"]
+        with mock.patch.object(linkedin_detail.requests.Session, "get", fake_get), \
+                mock.patch.object(linkedin_detail.time, "sleep"):
+            ok, err = linkedin_detail.enrich(jobs)
+        self.assertEqual(ok, 3)
+        self.assertEqual([j.description for j in jobs], ["Body", "Body", "", "Body"])
+        self.assertEqual(calls, ["1", "2", "2", "3", "3", "4"])
+        self.assertIn("1 筆重試後仍被擋", err)
+
+    def test_linkedin_detail_stops_when_blocked(self):
+        calls = []
+
+        def fake_get(self_, url, timeout=None):
+            calls.append(url)
+            return SimpleNamespace(status_code=429, text="", headers={"Retry-After": "5"})
+        jobs = [job(source="linkedin", source_id=str(i), description="") for i in range(10)]
+        with mock.patch.object(linkedin_detail.requests.Session, "get", fake_get), \
+                mock.patch.object(linkedin_detail.time, "sleep") as sl:
+            ok, err = linkedin_detail.enrich(jobs)
+        self.assertEqual((ok, len(calls)), (0, 2 * config.LINKEDIN_MAX_CONSEC_429))
+        self.assertIn(mock.call(5.0), sl.call_args_list)  # 照 Retry-After
+        self.assertIn("連續 3 筆被擋", err)
+
+    def test_linkedin_search_retry(self):
+        from jobbot.sources import jobspy_src
+
+        class DF:
+            def __init__(self, rows, errs):
+                self.rows, self.attrs = rows, {"errors": {"x": e for e in errs}} if errs else {}
+
+            def to_dict(self, _):
+                return self.rows
+        row = {"job_url": "https://www.linkedin.com/jobs/view/4000000001", "title": "PM", "id": "li-4000000001"}
+        row2 = {"job_url": "https://www.linkedin.com/jobs/view/4000000002", "title": "PM2", "id": "li-4000000002"}
+        results = [DF([row], ["response status code 429"]), DF([row2], [])]
+        fake = SimpleNamespace(scrape_jobs=lambda **k: results.pop(0))
+        s = settings()
+        s["main"]["keywords"], s["main"]["regions"], s["backup"]["keywords"] = ["kw"], ["Singapore"], []
+        with mock.patch.dict("sys.modules", {"jobspy": fake}), \
+                mock.patch.object(jobspy_src.time, "sleep"), \
+                mock.patch.object(jobspy_src, "queries", lambda _s: iter([("kw", "Singapore", False, "main")])):
+            jobs, errs = jobspy_src.collect_linkedin(s)
+        self.assertEqual(sorted(j.source_id for j in jobs), ["4000000001", "4000000002"])  # 兩次結果都保留
+        self.assertEqual(errs, [])  # 重試成功就不報錯
+
     def test_watch_url_parsing(self):
         p = ats.parse_watch_arg
         self.assertEqual(p("https://jobs.lever.co/certik/90a1766e"), ("lever", "certik"))

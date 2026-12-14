@@ -1,6 +1,8 @@
 """打開 LinkedIn 公開職缺頁，補齊職稱、公司、地點與內文。
 
-不登入；每次執行最多 config.LINKEDIN_DETAIL_MAX 筆，遇到 429 立刻停止。
+不登入；每次執行最多 config.LINKEDIN_DETAIL_MAX 筆。
+LinkedIn 的 429 是逐筆、機率性的：遇到時等一下重試一次，仍失敗就跳過這筆、繼續下一筆；
+連續好幾筆都失敗或等待時間用完才停止。
 """
 from __future__ import annotations
 
@@ -44,22 +46,47 @@ def parse_detail(page: str) -> dict:
     }
 
 
+def retry_wait(resp=None) -> float:
+    """429 後要等幾秒：有合理的 Retry-After 就照它，否則用預設值。"""
+    ra = (getattr(resp, "headers", None) or {}).get("Retry-After", "")
+    if str(ra).isdigit() and 0 < int(ra) <= 120:
+        return float(ra)
+    return float(config.LINKEDIN_RETRY_WAIT)
+
+
 def enrich(jobs: list[Job], limit: int | None = None) -> tuple[int, str]:
     """就地補齊資料。回傳 (成功筆數, 錯誤訊息)。"""
     limit = config.LINKEDIN_DETAIL_MAX if limit is None else limit
     todo = [j for j in jobs if j.source == "linkedin" and not j.description][: max(0, limit)]
-    ok = 0
+    ok = skipped = consec = 0
+    waited = 0.0
+    stopped = ""
     s = requests.Session()
     s.headers.update({"User-Agent": config.BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
     for i, j in enumerate(todo):
         if i:
             time.sleep(random.uniform(2, 4))
+        url = DETAIL_URL.format(id=j.source_id)
         try:
-            r = s.get(DETAIL_URL.format(id=j.source_id), timeout=20)
+            r = s.get(url, timeout=20)
+            if r.status_code == 429:
+                wait = retry_wait(r)
+                if waited + wait > config.LINKEDIN_BACKOFF_BUDGET:
+                    stopped = "等待時間用完"
+                    break
+                waited += wait
+                time.sleep(wait)
+                r = s.get(url, timeout=20)
         except requests.RequestException as e:
             return ok, f"職缺頁讀取失敗：{e}"
         if r.status_code == 429:
-            return ok, f"職缺頁被限流（429），已補 {ok}/{len(todo)} 筆"
+            skipped += 1
+            consec += 1
+            if consec >= config.LINKEDIN_MAX_CONSEC_429:
+                stopped = f"連續 {consec} 筆被擋"
+                break
+            continue
+        consec = 0
         if r.status_code != 200:
             continue
         d = parse_detail(r.text)
@@ -69,4 +96,11 @@ def enrich(jobs: list[Job], limit: int | None = None) -> tuple[int, str]:
         j.description = d["description"][:6000]
         if d["description"]:
             ok += 1
-    return ok, ""
+    if not (skipped or stopped):
+        return ok, ""
+    msg = f"職缺頁限流（429），已補 {ok}/{len(todo)} 筆"
+    if skipped:
+        msg += f"，{skipped} 筆重試後仍被擋、已跳過"
+    if stopped:
+        msg += f"；{stopped}，其餘下次再補"
+    return ok, msg

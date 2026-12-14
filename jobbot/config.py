@@ -51,6 +51,10 @@ BOT_UA = "job-alert-bot/1.0"  # 官方招募系統 API 用
 # 各來源最短抓取間隔（小時）；LinkedIn 一天一次就好
 SOURCE_MIN_INTERVAL_HOURS = {"linkedin": 20}
 LINKEDIN_DETAIL_MAX = 30   # 每次最多打開幾筆 LinkedIn 職缺頁抓內文
+# LinkedIn 的 429 是逐筆、機率性的：等一下重試常會成功，某筆被擋也不代表後面都會被擋
+LINKEDIN_RETRY_WAIT = 30   # 遇到 429 後等幾秒再重試一次（有 Retry-After 且不超過 120 秒時照它）
+LINKEDIN_MAX_CONSEC_429 = 3  # 連續幾筆重試後仍 429 才判定被封鎖、停止
+LINKEDIN_BACKOFF_BUDGET = 300  # 單次執行累計最多為 429 等待幾秒
 PENDING_MARGIN = 2.0       # 僅依標題、分數在門檻下 2 分內的 LinkedIn 職缺，先保留待補內文重評
 PENDING_DAYS = 7           # 待補內文最多保留幾天
 PENDING_MAX = 80
