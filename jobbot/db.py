@@ -22,7 +22,13 @@ CREATE TABLE IF NOT EXISTS ats_jobs (
 CREATE TABLE IF NOT EXISTS applied (
     url TEXT PRIMARY KEY, mkey TEXT, note TEXT, ts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS history (
+    uid TEXT PRIMARY KEY, ts INTEGER NOT NULL, line TEXT, source TEXT,
+    title TEXT, company TEXT, location TEXT, url TEXT, score REAL, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS history_ts ON history(ts);
 """
+HISTORY_DAYS = 365
 
 
 def connect() -> sqlite3.Connection:
@@ -86,9 +92,22 @@ def mark_seen(conn: sqlite3.Connection, keys: Iterable[str]) -> None:
 
 
 def prune_seen(conn: sqlite3.Connection, days: int = 120) -> None:
+    """刪除超過 days 天的已通知與評分紀錄。
+
+    官方職缺頁上還開著的職缺每次檢查都會 touch()，所以要等下架後才開始倒數。
+    """
     cutoff = int(time.time()) - days * 86400
     conn.execute("DELETE FROM seen WHERE ts < ?", (cutoff,))
     conn.execute("DELETE FROM scores WHERE ts < ?", (cutoff,))
+    conn.execute("DELETE FROM history WHERE ts < ?", (int(time.time()) - HISTORY_DAYS * 86400,))
+    conn.commit()
+
+
+def touch(conn: sqlite3.Connection, seen_keys: Iterable[str], score_uids: Iterable[str]) -> None:
+    """把仍然開著的職缺的已通知與評分紀錄時間更新為現在，避免被 prune_seen 刪掉。"""
+    now = int(time.time())
+    conn.executemany("UPDATE seen SET ts=? WHERE key=?", [(now, k) for k in seen_keys if k])
+    conn.executemany("UPDATE scores SET ts=? WHERE uid=?", [(now, u) for u in score_uids if u])
     conn.commit()
 
 
@@ -128,3 +147,24 @@ def clear_scores(conn) -> int:
     n = conn.execute("DELETE FROM scores").rowcount
     conn.commit()
     return n
+
+
+# ---------- 推送紀錄 ----------
+def add_history(conn, jobs) -> None:
+    now = int(time.time())
+    conn.executemany(
+        "INSERT OR REPLACE INTO history(uid, ts, line, source, title, company, location, url, score, reason) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [(j.uid, now, j.line, j.source, j.title, j.company, j.location, j.url, j.score, j.reason) for j in jobs],
+    )
+    conn.commit()
+
+
+def search_history(conn, query: str = "", limit: int = 20) -> list[tuple]:
+    sql = "SELECT ts, line, title, company, location, url, score FROM history"
+    params: list = []
+    if query:
+        sql += " WHERE title LIKE ? OR company LIKE ? OR location LIKE ?"
+        params = [f"%{query}%"] * 3
+    sql += " ORDER BY ts DESC, score DESC LIMIT ?"
+    return conn.execute(sql, [*params, limit]).fetchall()

@@ -37,6 +37,8 @@ HELP = """<b>職缺通知 bot</b>
 /watch del certik　/watch filter add tokeniz　/watch hours 3
 /check — 立即檢查官方職缺頁
 <b>已投遞</b> /applied 職缺網址 [備註]　/applied list　/applied del 網址
+<b>推送紀錄</b>（保留一年）
+/history — 最近 20 筆　/history custody — 搜尋職稱／公司／地點
 <b>評分規則</b>
 /profile — 查看目前內容
 直接傳 .md 或 .txt 檔給 bot — 更新評分規則
@@ -50,7 +52,7 @@ COMMANDS = [
     ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區"),
     ("salary", "年薪門檻"), ("level", "備案線職級字"), ("exclude", "排除字"), ("conflict", "衝突標註"),
     ("score", "評分門檻"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
-    ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("sources", "開關來源"), ("time", "每日推送時間"),
+    ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"),
 ]
 
@@ -262,6 +264,24 @@ class Bot:
         db.add_applied(self.conn, url, mkey, rest.strip())
         return "已記錄。之後這個職缺再出現會標「已投過」，下架時也會通知你。"
 
+    # ---------- 推送紀錄 ----------
+    def cmd_history(self, chat_id, arg: str):
+        query = arg.strip()
+        rows = db.search_history(self.conn, query, 20)
+        if not rows:
+            msg = f"找不到含「{esc(query)}」的推送紀錄。" if query else "還沒有推送紀錄。"
+            return telegram.send(msg, chat_id)
+        head = f"<b>推送紀錄</b>" + (f"：「{esc(query)}」" if query else "") + f"（最近 {len(rows)} 筆）"
+        lines = []
+        for ts, line, title, company, location, url, score in rows:
+            d = datetime.fromtimestamp(ts, self.tz).strftime("%m/%d")
+            tag = "🎯" if line == "main" else "🏠"
+            sc = f" ⭐{score:.1f}" if score is not None else ""
+            loc = f" · {esc(location[:25])}" if location else ""
+            lines.append(f'{d} {tag}{sc} <a href="{esc(url)}">{esc(title)}</a>\n　　{esc(company)}{loc}')
+        for m in telegram.split_blocks([head] + lines):
+            telegram.send(m, chat_id)
+
     # ---------- 評分規則 ----------
     def show_profile(self, chat_id):
         if not config.PROFILE_PATH.exists():
@@ -349,6 +369,8 @@ class Bot:
             return reply(self.cmd_applied(arg))
         if cmd == "profile":
             return self.cmd_profile(chat_id, arg)
+        if cmd == "history":
+            return self.cmd_history(chat_id, arg)
         if cmd == "score":
             try:
                 v = float(arg)

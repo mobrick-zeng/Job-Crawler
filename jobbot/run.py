@@ -124,6 +124,7 @@ def run_daily(args, settings, conn, today) -> int:
         telegram.send(m)
     shown = sorted(kept, key=lambda j: -(j.score or 5))[: settings.get("max_items", 40)]
     db.mark_seen(conn, _keys(shown) + _keys(low))
+    db.add_history(conn, shown)
     db.prune_seen(conn)
     db.kv_set(conn, "last_run", {"date": today.isoformat(), "ts": time.time(), "count": len(kept)})
     return 0
@@ -147,6 +148,7 @@ def run_ats(args, settings, conn, today) -> int:
     for m in msgs:
         telegram.send(m)
     db.mark_seen(conn, _keys(kept) + _keys(low))
+    db.add_history(conn, kept)
     ats.mark_notified(conn, [j.uid for j in kept])
     db.kv_set(conn, "last_ats_run", time.time())
     return 0

@@ -241,6 +241,44 @@ class AtsTest(unittest.TestCase):
         self.assertEqual(closed2, [("Co", "Product Lead, Digital Assets", "https://jobs.lever.co/co/a")])
 
 
+class RetentionTest(unittest.TestCase):
+    def test_open_ats_job_survives_prune(self):
+        import time as _t
+        conn = db.connect()
+        s = settings(watch=[{"ats": "lever", "slug": "keep", "name": "K"}], watch_filter=["product"])
+        posting = [{"id": "z", "text": "Product Lead", "hostedUrl": "https://jobs.lever.co/keep/z",
+                    "categories": {"location": "Singapore"}}]
+        old = int(_t.time()) - 200 * 86400
+        conn.execute("INSERT INTO seen(key, ts) VALUES(?, ?)", ("ats:lever:keep:z", old))
+        conn.execute("INSERT INTO scores(uid, score, reason, basis, ts) VALUES(?,?,?,?,?)",
+                     ("ats:lever:keep:z", 8, "r", "內文", old))
+        conn.execute("INSERT INTO seen(key, ts) VALUES(?, ?)", ("linkedin:999", old))  # 一般來源照常過期
+        conn.commit()
+        with mock.patch.object(ats, "_get", return_value=posting):
+            ats.check(s, conn)
+        db.prune_seen(conn)
+        self.assertTrue(db.is_seen(conn, ["ats:lever:keep:z"]))
+        self.assertIsNotNone(db.get_score(conn, "ats:lever:keep:z"))
+        self.assertFalse(db.is_seen(conn, ["linkedin:999"]))
+        # 下架後不再刷新，倒數開始
+        with mock.patch.object(ats, "_get", return_value=[]):
+            ats.check(s, conn)
+        conn.execute("UPDATE seen SET ts=? WHERE key=?", (old, "ats:lever:keep:z"))
+        conn.commit()
+        db.prune_seen(conn)
+        self.assertFalse(db.is_seen(conn, ["ats:lever:keep:z"]))
+
+    def test_history(self):
+        conn = db.connect()
+        db.add_history(conn, [job(source_id="h1", title="Head of Custody", company="Zodia", line="main",
+                                  location="Singapore", score=8.6),
+                              job(source_id="h2", title="資深產品經理", company="某科技")])
+        rows = db.search_history(conn, "custody")
+        self.assertEqual([r[2] for r in rows], ["Head of Custody"])
+        self.assertGreaterEqual(len(db.search_history(conn, "")), 2)
+        self.assertEqual(db.search_history(conn, "不存在"), [])
+
+
 class ScoringTest(unittest.TestCase):
     def test_disabled_without_key(self):
         self.assertFalse(scoring.enabled())
@@ -353,6 +391,15 @@ class BotTest(unittest.TestCase):
         self.assertIn("只接受", self.sent[-1])
         for f in (prof, bak):
             f.unlink(missing_ok=True)
+
+    def test_history_command(self):
+        db.add_history(self.b.conn, [job(source_id="hx", title="Tokenization <Lead>", company="Acme",
+                                         line="main", score=7.8, url="https://a/b")])
+        self.b.handle("42", "/history tokeniz")
+        self.assertIn("Tokenization &lt;Lead&gt;", self.sent[-1])
+        self.assertIn("⭐7.8", self.sent[-1])
+        self.b.handle("42", "/history 沒有這個")
+        self.assertIn("找不到", self.sent[-1])
 
     def test_stranger_document_ignored(self):
         with mock.patch.object(self.bot_mod.telegram, "download") as dl:

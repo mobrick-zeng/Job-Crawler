@@ -12,9 +12,9 @@ from datetime import datetime
 
 import requests
 
-from .. import config
+from .. import config, db
 from ..models import Job
-from ..process import norm_url
+from ..process import merge_key, norm_url
 
 API = {
     "lever": "https://api.lever.co/v0/postings/{slug}?mode=json",
@@ -169,6 +169,8 @@ def check(settings: dict, conn, dry: bool = False, include_first: bool = True):
             "ON CONFLICT(uid) DO UPDATE SET last_seen=excluded.last_seen, closed=0",
             [(j.uid, board, j.company, j.title, j.url, now, now) for j in rel],
         )
+        # 還開著的職缺刷新紀錄時間：要等下架後才開始 120 天倒數，避免長期開著的職缺被重推
+        db.touch(conn, [k for j in rel for k in (j.uid, merge_key(j))], [j.uid for j in rel])
         present = {j.uid for j in all_jobs}
         rows = conn.execute(
             "SELECT uid, company, title, url, notified FROM ats_jobs WHERE board=? AND closed=0", (board,)
