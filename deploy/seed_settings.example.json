@@ -1,18 +1,19 @@
 {
+  "labels": {"main": "🎯 主線・海外支付", "backup": "🏠 備案線・台灣"},
   "main": {
-    "keywords": ["\"digital assets\" AND custody"],
-    "regions": ["Singapore", "United Arab Emirates", "Hong Kong", "Japan", "Australia"],
+    "keywords": ["\"payments\" AND (product OR \"product manager\")", "acquiring AND product"],
+    "regions": ["Singapore", "Japan", "Hong Kong"],
     "salary_min_year_twd": 0
   },
   "backup": {
-    "keywords": ["Senior Product Manager"],
-    "salary_min_year_twd": 1500000
+    "keywords": ["資深產品經理", "Senior Product Manager", "支付 產品"],
+    "salary_min_year_twd": 1800000
   },
-  "exclude": [],
+  "exclude": ["派遣", "約聘"],
   "conflicts": [],
-  "watch": [
-    {"ats": "lever", "slug": "example", "name": "Example Co"}
-  ],
+  "interests": {"companies": [], "topics": ["cross-border payments"]},
+  "watch": [],
+  "watch_filter": ["product", "payment", "acquiring", "merchant"],
   "score_min": 7.0,
   "time": "09:00"
 }

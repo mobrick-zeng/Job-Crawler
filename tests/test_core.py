@@ -467,6 +467,17 @@ class BotTest(unittest.TestCase):
     def tearDown(self):
         self.p.stop()
 
+    def test_label(self):
+        self.b.handle("42", "/label main 🎯 主線・海外支付")
+        self.b.handle("42", "/label oops x")
+        s = db.load_settings(self.b.conn)
+        self.assertEqual(s["labels"], {"main": "🎯 主線・海外支付", "backup": "🏠 備案線・台灣"})
+        self.assertIn("用法", self.sent[-1])
+        msgs = summary.build([job(line="main", score=8)], s, {}, [])
+        self.assertIn("━━ 🎯 主線・海外支付（1）━━", msgs[0])
+        [m] = summary.build_ats([job(line="backup", source="ats", score=8)], [], [], s)
+        self.assertIn("━━ 🏠 備案線・台灣（1）━━", m)
+
     def test_parse_money(self):
         pm = self.bot_mod.parse_money
         self.assertEqual(pm("150萬"), 1500000)

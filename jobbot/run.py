@@ -158,7 +158,7 @@ def run_ats(args, settings, conn, today) -> int:
     new, errors, closed = ats.check(settings, conn, args.dry_run, include_first=scoring.enabled() or args.dry_run)
     kept, low, _stats = pipeline(new, settings, conn, today, args.dry_run)
     kept = kept[: settings.get("max_items", 40)]
-    msgs = summary.build_ats(kept, closed, errors)
+    msgs = summary.build_ats(kept, closed, errors, settings)
     if args.dry_run:
         for m in msgs or ["（沒有新職缺或下架）"]:
             print(m, "\n" + "=" * 40)

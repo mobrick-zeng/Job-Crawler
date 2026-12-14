@@ -6,7 +6,7 @@ from typing import Optional
 
 # remote 欄位：full / hybrid / onsite / unknown
 REMOTE_LABELS = {"full": "遠端", "hybrid": "混合", "onsite": "到班", "unknown": ""}
-LINE_LABELS = {"main": "🎯 主線・海外數位資產", "backup": "🏠 備案線・台灣"}
+LINE_LABELS = {"main": "🎯 主線", "backup": "🏠 備案線・台灣"}  # 預設值；實際用 settings["labels"]
 
 # 薪資週期 → 換算月薪的倍數
 INTERVAL_TO_MONTH = {

@@ -32,6 +32,7 @@ HELP = """<b>職缺通知 bot</b>
 <b>排除字</b>（標題或公司）/exclude add 範例銀行, 外包
 <b>衝突標註</b> /conflict add 廠商A, 廠商B
 <b>評分門檻</b> /score 7
+<b>兩條線的標題</b> /label main 🎯 主線・海外　/label backup 🏠 台灣
 <b>官方職缺頁</b>
 /watch list　/watch add https://jobs.lever.co/certik
 /watch del certik　/watch filter add tokeniz　/watch hours 3
@@ -56,7 +57,7 @@ HELP = """<b>職缺通知 bot</b>
 COMMANDS = [
     ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區"),
     ("salary", "年薪門檻"), ("level", "備案線職級字"), ("exclude", "排除字"), ("conflict", "衝突標註"),
-    ("score", "評分門檻"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
+    ("score", "評分門檻"), ("label", "兩條線的標題"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
     ("add_interested", "新增關注企業／方向"), ("interested", "關注清單：查看／刪除"),
     ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"),
@@ -140,10 +141,10 @@ class Bot:
         score = f"{s['score_min']:g} 分以上" if scoring.enabled() else "未啟用（缺 ANTHROPIC_API_KEY 或 profile）"
         return (
             "<b>目前設定</b>\n"
-            f"<b>主線</b> 關鍵字：{esc('、'.join(s['main']['keywords']) or '（未設定）')}\n"
-            f"　地區：{esc('、'.join(s['main']['regions']))}\n"
+            f"<b>主線</b>（{esc(s['labels']['main'])}）關鍵字：{esc('、'.join(s['main']['keywords']) or '（未設定）')}\n"
+            f"　地區：{esc('、'.join(s['main']['regions']) or '（未設定，只搜台灣遠端）')}\n"
             f"　年薪門檻：{money_text(s['main']['salary_min_year_twd'])}\n"
-            f"<b>備案線</b> 關鍵字：{esc('、'.join(s['backup']['keywords']) or '（未設定）')}\n"
+            f"<b>備案線</b>（{esc(s['labels']['backup'])}）關鍵字：{esc('、'.join(s['backup']['keywords']) or '（未設定）')}\n"
             f"　年薪門檻：{money_text(s['backup']['salary_min_year_twd'])}\n"
             f"　職級字：{esc('、'.join(s['backup']['levels']))}\n"
             f"排除字：{esc('、'.join(s['exclude']) or '無')}\n"
@@ -486,6 +487,15 @@ class Bot:
             s["max_items"] = int(arg)
             self.save(s)
             return reply(f"每次最多 {arg} 筆")
+        if cmd == "label":
+            s = self.s
+            line, _, text = arg.partition(" ")
+            if line not in ("main", "backup") or not text.strip():
+                return reply("用法：/label main 🎯 主線・海外　或　/label backup 🏠 台灣\n"
+                             f"目前：主線「{esc(s['labels']['main'])}」、備案線「{esc(s['labels']['backup'])}」")
+            s["labels"][line] = text.strip()[:40]
+            self.save(s)
+            return reply(f"已更新：{esc(s['labels'][line])}")
         if cmd == "now":
             if self.start_run(["--force"] if arg == "force" else []):
                 return reply("🔎 開始產生日報，完成後推送（約 3–10 分鐘）")
@@ -572,7 +582,7 @@ class Bot:
             rc = self.proc.returncode
             if rc not in (0, 1):  # 1 = 另一個程序執行中
                 try:
-                    telegram.send(f"❌ 抓取程序異常結束（代碼 {rc}），請查看 journalctl -u job-alert-bot")
+                    telegram.send(f"❌ 抓取程序異常結束（代碼 {rc}），請查看 journalctl -u {config.SERVICE_NAME}")
                 except Exception:  # noqa: BLE001
                     log.exception("回報失敗")
             self.proc = None

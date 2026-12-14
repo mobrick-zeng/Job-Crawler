@@ -55,7 +55,7 @@ systemd 服務 `job-alert-bot` 只跑一個輕量的 Telegram bot（長輪詢）
 
 1. 把資料夾複製到機器上，例如 `~/job-alert-bot`。
 2. （可選）把個人檔案放進 `data/`。這個資料夾不在 git 裡；不放也能啟動，之後在 TG 設定即可：
-   - `data/profile.md`：給 Claude 評分用的背景與規則（範本：`deploy/profile.example.md`）。也可以啟動後直接把 `.md` 檔傳給 bot。
+   - `data/profile.md`：給 Claude 評分用的背景與規則（範本：`deploy/profile.example.md`，附填寫說明；完整示範：`deploy/profile.sample.md`）。也可以啟動後直接把 `.md` 檔傳給 bot。
    - `data/seed_settings.json`：第一次啟動時套用的設定（範本：`deploy/seed_settings.example.json`）。只在還沒用 TG 改過任何設定時讀一次。
 3. 執行：
    ```bash
@@ -147,6 +147,7 @@ cd ~/job-alert-bot
 | `/exclude add 範例銀行, 外包` | 標題或公司含這些字就排除 |
 | `/conflict add 廠商A` | 公司名稱含這些字時標註 ⚠️，不排除 |
 | `/score 7` | 只推送幾分以上的職缺 |
+| `/label main 🎯 主線・海外支付`、`/label backup 🏠 台灣` | 推送訊息裡兩條線的標題 |
 | `/watch list`、`/watch add https://jobs.lever.co/公司 [名稱]`、`/watch del 名稱` | 管理監看的官方職缺頁 |
 | `/watch filter add tokeniz`、`/watch hours 3` | 官方職缺頁的標題過濾字、檢查間隔 |
 | `/add_interested Acme`、`/add_interested 企業 範例銀行`、`/add_interested 方向 tokenized deposits` | 新增關注企業或方向。不指定時 bot 會出按鈕讓你選；企業會自動找 Lever／Greenhouse／Ashby／Workable 職缺頁，找到就出「加入監看」按鈕 |
@@ -191,6 +192,36 @@ cd ~/job-alert-bot
 ## 費用
 
 用預設的 Claude Haiku 5.5，一筆職缺約 2–3K input tokens，一天評幾十筆，每月大約幾十元台幣。第一次檢查官方職缺頁時，會一次評完所有目前開著的職缺（約 300 筆），之後只評新出現的職缺。
+
+## 部署給另一個人
+
+這個 bot 是單人使用的設計：一份部署只服務一個 Telegram 帳號、一份評分規則。給另一個人用，就是**另外部署一份**，資料完全分開。
+
+**對方要準備：**
+
+| 項目 | 說明 |
+|---|---|
+| Telegram bot | 用 @BotFather 另建一個，token 填進新那份的 `.env` |
+| `data/profile.md` | 照 `deploy/profile.example.md` 填寫；參考 `deploy/profile.sample.md` 的示範 |
+| `data/seed_settings.json` | 選填，照 `deploy/seed_settings.example.json` 修改。關鍵字、地區、監看清單之後都能在 TG 設定 |
+| Anthropic API key | 可以共用，但費用會算在 key 的擁有者帳上 |
+| Gmail IMAP | 選填，要收 LinkedIn Job Alert 信才需要，用對方自己的信箱 |
+
+**同一台機器跑第二份：**
+
+```bash
+git clone https://github.com/<owner>/<repo>.git ~/job-alert-bot-alice
+cd ~/job-alert-bot-alice
+bash deploy/install.sh alice     # 第一次建立 .env 後停下
+nano .env                        # 填對方的 TG_BOT_TOKEN 等
+# 放入 data/profile.md、data/seed_settings.json（選填）
+bash deploy/install.sh alice     # 服務名稱為 job-alert-bot-alice
+```
+
+- 不加名稱時，服務名稱是 `job-alert-bot`。如果要裝的資料夾跟這個名稱已經在用的不同，腳本會停下來，不會蓋掉原本的服務。
+- 每份常駐約 30 MB；抓取子程序尖峰約 200–250 MB。1 GB 的機器上，請用 `/time` 把各份的日報時間錯開至少 30 分鐘。官網監看的排程偶爾仍可能撞在一起，要完全隔離就開另一台 VM。
+
+**適用範圍：** 兩條線依職缺地點自動分流（地點在台灣且不是遠端 → 備案線，其他 → 主線），所以適合「人在台灣、同時看海外和台灣機會」的人，領域不限。只想看一條線的話，在 profile 裡把另一條寫成「不考慮，一律給 2 分以下」，並把那條線的關鍵字留空、少抓用不到的職缺（Job Alert 信和官網職缺仍會依地點分到那條線，由評分擋掉）。
 
 ## 隱私
 

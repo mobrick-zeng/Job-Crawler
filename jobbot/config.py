@@ -24,6 +24,8 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 DB_PATH = ROOT / os.environ.get("DB_PATH", "data/jobbot.db")
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Taipei")
+# systemd 服務名稱（同一台機器跑多份時各自不同；由 install.sh 寫入 service 檔）
+SERVICE_NAME = os.environ.get("SERVICE_NAME", "job-alert-bot")
 
 # 個人化檔案（都在 data/，不進 git）
 PROFILE_PATH = ROOT / os.environ.get("PROFILE_PATH", "data/profile.md")
@@ -55,13 +57,14 @@ PENDING_MAX = 80
 PENDING_FILL_PER_ATS = 10  # 每次官網檢查順便補幾筆內文（錯開 LinkedIn 搜尋的時段）
 
 DEFAULT_SETTINGS = {
-    # 主線：海外數位資產職缺（到班、混合、遠端都收）
+    # 兩條線依職缺地點自動分流：地點在台灣且不是遠端 → 備案線；其他（海外、遠端）→ 主線
+    # 主線：關鍵字 × 每個地區搜尋，另加台灣的遠端職缺（到班、混合、遠端都收）
     "main": {
         "keywords": [],
-        "regions": ["Singapore", "United Arab Emirates", "Hong Kong", "Japan", "Australia"],
+        "regions": [],
         "salary_min_year_twd": 0,
     },
-    # 備案線：台灣到班
+    # 備案線：台灣到班，有職級字與年薪門檻
     "backup": {
         "keywords": [],
         "salary_min_year_twd": 1500000,
@@ -75,10 +78,10 @@ DEFAULT_SETTINGS = {
     "score_min": 7.0,
     "sources": {"104": True, "cake": True, "indeed": True, "linkedin": True, "linkedin_email": True},
     "watch": [],            # [{"ats": "lever", "slug": "certik", "name": "CertiK"}]
-    "watch_filter": ["product", "solution", "digital asset", "custody", "token", "stablecoin",
-                     "blockchain", "presales", "pre-sales", "consult", "partnership", "business analyst"],
+    "watch_filter": [],     # 官方職缺頁的標題過濾字；空白 = 全部職缺都評分
     "watch_hours": 3,
     "time": "09:00",
     "max_items": 40,
     "max_age_days": 7,
+    "labels": {"main": "🎯 主線", "backup": "🏠 備案線・台灣"},  # 推送訊息裡兩條線的標題
 }

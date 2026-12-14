@@ -1,5 +1,5 @@
 [Unit]
-Description=Job alert Telegram bot
+Description=Job alert Telegram bot (__NAME__)
 After=network-online.target
 Wants=network-online.target
 
@@ -14,6 +14,7 @@ RestartSec=30
 MemoryHigh=350M
 MemoryMax=450M
 Environment=PYTHONUNBUFFERED=1
+Environment=SERVICE_NAME=__NAME__
 
 [Install]
 WantedBy=multi-user.target

@@ -51,12 +51,13 @@ def _sorted(jobs: list[Job]) -> list[Job]:
     ))
 
 
-def _sections(jobs: list[Job]) -> list[str]:
+def _sections(jobs: list[Job], labels: dict | None = None) -> list[str]:
+    labels = {**LINE_LABELS, **(labels or {})}
     blocks = []
     for line in ("main", "backup"):
         items = _sorted([j for j in jobs if j.line == line])
         if items:
-            blocks.append(f"━━ {LINE_LABELS[line]}（{len(items)}）━━")
+            blocks.append(f"━━ {esc(labels[line])}（{len(items)}）━━")
             blocks.extend(job_block(j) for j in items)
     return blocks
 
@@ -70,7 +71,7 @@ def build(jobs: list[Job], settings: dict, errors: dict[str, str], skipped: list
     head = f"📋 <b>職缺日報 {today:%m/%d}</b>　共 {len(jobs)} 筆"
     if len(jobs) > max_items:
         head += f"（顯示前 {max_items} 筆，其餘明天）"
-    blocks = [head] + _sections(shown)
+    blocks = [head] + _sections(shown, settings.get("labels"))
     if not jobs:
         blocks.append("今天沒有符合條件的新職缺。")
 
@@ -96,11 +97,11 @@ def build(jobs: list[Job], settings: dict, errors: dict[str, str], skipped: list
     return split_blocks(blocks)
 
 
-def build_ats(jobs: list[Job], closed: list[tuple], errors: list[str]) -> list[str]:
+def build_ats(jobs: list[Job], closed: list[tuple], errors: list[str], settings: dict | None = None) -> list[str]:
     blocks = []
     if jobs:
         blocks.append(f"🆕 <b>官方職缺頁新職缺</b>（{len(jobs)}）")
-        blocks += _sections(jobs)
+        blocks += _sections(jobs, (settings or {}).get("labels"))
     if closed:
         lines = [f"🚫 <b>已下架</b>（{len(closed)}）"]
         lines += [f'• {esc(c)}：<a href="{esc(u)}">{esc(t)}</a>' for c, t, u in closed]
