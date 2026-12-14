@@ -122,3 +122,9 @@ def del_applied(conn, url: str) -> int:
 
 def list_applied(conn) -> list[tuple]:
     return conn.execute("SELECT url, mkey, note, ts FROM applied ORDER BY ts DESC").fetchall()
+
+
+def clear_scores(conn) -> int:
+    n = conn.execute("DELETE FROM scores").rowcount
+    conn.commit()
+    return n

@@ -18,9 +18,9 @@
 ## 部署（Ubuntu 24.04 / OCI）
 
 1. 把資料夾複製到機器上，例如 `~/job-alert-bot`。
-2. 把個人檔案放進 `data/`。這個資料夾不在 git 裡，請從自己的電腦用 `scp` 複製過去：
-   - `data/profile.md`：給 Claude 評分用的背景與規則（範本：`deploy/profile.example.md`）
-   - `data/seed_settings.json`：第一次啟動時套用的設定（範本：`deploy/seed_settings.example.json`）
+2. （可選）把個人檔案放進 `data/`。這個資料夾不在 git 裡；不放也能啟動，之後在 TG 設定即可：
+   - `data/profile.md`：給 Claude 評分用的背景與規則（範本：`deploy/profile.example.md`）。也可以啟動後直接把 `.md` 檔傳給 bot。
+   - `data/seed_settings.json`：第一次啟動時套用的設定（範本：`deploy/seed_settings.example.json`）。只在還沒用 TG 改過任何設定時讀一次。
 3. 執行：
    ```bash
    cd ~/job-alert-bot
@@ -60,6 +60,7 @@ cd ~/job-alert-bot
 | `/watch filter add tokeniz`、`/watch hours 3` | 官方職缺頁的標題過濾字、檢查間隔 |
 | `/check` | 立即檢查官方職缺頁 |
 | `/applied 網址 [備註]`、`/applied list`、`/applied del 網址` | 記錄已投遞的職缺 |
+| `/profile`、`/profile set`（換行後貼上內容）、`/profile undo` | 查看、更新、還原評分規則；也可以直接把 `.md` 或 `.txt` 檔傳給 bot。更新後會清除評分快取，還沒推送過的職缺用新規則重新評分 |
 | `/sources` | 用按鈕開關各來源 |
 | `/time 09:00`、`/max 40` | 日報時間、每次最多列幾筆 |
 | `/settings`、`/now`、`/now force` | 目前設定、立即產生日報 |

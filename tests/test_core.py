@@ -326,6 +326,41 @@ class BotTest(unittest.TestCase):
         self.b.handle("42", "/applied https://jobs.lever.co/certik/abc CertiK Lead PM")
         self.assertEqual(db.list_applied(self.b.conn)[0][2], "CertiK Lead PM")
 
+    def test_profile_commands(self):
+        prof = Path(os.environ["PROFILE_PATH"])
+        bak = prof.with_suffix(".md.bak")
+        for f in (prof, bak):
+            f.unlink(missing_ok=True)
+        h = lambda t: self.b.handle("42", t)  # noqa: E731
+        h("/profile")
+        self.assertIn("還沒有評分規則", self.sent[-1])
+        db.put_score(self.b.conn, "x:1", 5, "r", "內文")
+        h("/profile set\n# 規則 v1\n- 只要數位資產相關的 <產品> 職")
+        self.assertIn("已更新", self.sent[-1])
+        self.assertIn("清除 1 筆", self.sent[-1])
+        self.assertEqual(prof.read_text(encoding="utf-8"), "# 規則 v1\n- 只要數位資產相關的 <產品> 職\n")
+        h("/profile")
+        self.assertIn("&lt;產品&gt;", self.sent[-1])  # HTML 已跳脫
+        with mock.patch.object(self.bot_mod.telegram, "download", return_value="\ufeff# 規則 v2 從檔案上傳，內容需要超過二十個字才會更新".encode()):
+            self.b.process_update({"update_id": 2, "message": {
+                "chat": {"id": 42}, "document": {"file_id": "f", "file_name": "profile.md"}}})
+        self.assertEqual(prof.read_text(encoding="utf-8"), "# 規則 v2 從檔案上傳，內容需要超過二十個字才會更新\n")
+        h("/profile undo")
+        self.assertIn("v1", prof.read_text(encoding="utf-8"))
+        h("/profile set 太短")
+        self.assertIn("太短", self.sent[-1])
+        self.b.handle_document("42", {"file_id": "f", "file_name": "photo.jpg"})
+        self.assertIn("只接受", self.sent[-1])
+        for f in (prof, bak):
+            f.unlink(missing_ok=True)
+
+    def test_stranger_document_ignored(self):
+        with mock.patch.object(self.bot_mod.telegram, "download") as dl:
+            self.b.process_update({"update_id": 3, "message": {
+                "chat": {"id": 7}, "document": {"file_id": "f", "file_name": "evil.md"}}})
+        dl.assert_not_called()
+        self.assertEqual(self.sent, [])
+
     def test_ignores_strangers(self):
         self.b.process_update({"update_id": 1, "message": {"text": "/kw main add hack", "chat": {"id": 7}}})
         self.assertEqual(self.sent, [])

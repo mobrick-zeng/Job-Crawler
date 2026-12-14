@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -36,6 +37,11 @@ HELP = """<b>職缺通知 bot</b>
 /watch del certik　/watch filter add tokeniz　/watch hours 3
 /check — 立即檢查官方職缺頁
 <b>已投遞</b> /applied 職缺網址 [備註]　/applied list　/applied del 網址
+<b>評分規則</b>
+/profile — 查看目前內容
+直接傳 .md 或 .txt 檔給 bot — 更新評分規則
+/profile set（換行後貼上內容）— 用文字更新
+/profile undo — 還原上一版
 <b>其他</b>
 /sources — 開關來源　/time 09:00　/max 40
 /settings — 目前設定　/now — 立即產生日報（/now force 連 LinkedIn 也強制）"""
@@ -44,7 +50,7 @@ COMMANDS = [
     ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區"),
     ("salary", "年薪門檻"), ("level", "備案線職級字"), ("exclude", "排除字"), ("conflict", "衝突標註"),
     ("score", "評分門檻"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
-    ("applied", "已投遞紀錄"), ("sources", "開關來源"), ("time", "每日推送時間"),
+    ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"),
 ]
 
@@ -77,8 +83,28 @@ def _get(s: dict, path: tuple):
     return s, path[-1]
 
 
+def _chunks(text: str, size: int) -> list[str]:
+    """依行切段，每段不超過 size 字。"""
+    out, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        if cur and len(cur) + len(line) > size:
+            out.append(cur)
+            cur = ""
+        cur += line[:size]
+    if cur:
+        out.append(cur)
+    return out
+
+
 def money_text(v: int) -> str:
     return "不限" if not v else f"NT${v / 10000:g}萬/年"
+
+
+PROFILE_MAX_BYTES = 50 * 1024
+
+
+def _profile_backup():
+    return config.PROFILE_PATH.with_suffix(config.PROFILE_PATH.suffix + ".bak")
 
 
 class Bot:
@@ -236,8 +262,72 @@ class Bot:
         db.add_applied(self.conn, url, mkey, rest.strip())
         return "已記錄。之後這個職缺再出現會標「已投過」，下架時也會通知你。"
 
+    # ---------- 評分規則 ----------
+    def show_profile(self, chat_id):
+        if not config.PROFILE_PATH.exists():
+            return telegram.send("還沒有評分規則，評分功能未啟用。\n直接傳 .md 檔給我，或用 /profile set 換行後貼上內容。", chat_id)
+        text = config.PROFILE_PATH.read_text(encoding="utf-8")
+        blocks = [f"<b>目前的評分規則</b>（{len(text)} 字）"] + [
+            f"<pre>{esc(p)}</pre>" for p in _chunks(text, 3500)]
+        for m in telegram.split_blocks(blocks):
+            telegram.send(m, chat_id)
+
+    def save_profile(self, content: str) -> str:
+        content = content.strip()
+        if len(content) < 20:
+            return "內容太短，沒有更新。"
+        if len(content.encode("utf-8")) > PROFILE_MAX_BYTES:
+            return f"內容太長（上限 {PROFILE_MAX_BYTES // 1024} KB），沒有更新。"
+        config.PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if config.PROFILE_PATH.exists():
+            _profile_backup().write_text(config.PROFILE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        config.PROFILE_PATH.write_text(content + "\n", encoding="utf-8")
+        n = db.clear_scores(self.conn)
+        note = "" if os.environ.get("ANTHROPIC_API_KEY") else "\n⚠️ 尚未設定 ANTHROPIC_API_KEY，評分仍未啟用。"
+        return (f"✅ 評分規則已更新（{len(content)} 字），清除 {n} 筆評分快取。\n"
+                f"還沒推送過的職缺會用新規則重新評分；已推送或已判定低分的不會再出現。\n"
+                f"想還原上一版：/profile undo{note}")
+
+    def cmd_profile(self, chat_id, arg: str):
+        if arg[:3].lower() == "set" and (len(arg) == 3 or arg[3].isspace()):
+            sub, rest = "set", arg[3:]
+        else:
+            sub, _, rest = arg.partition(" ")
+            sub = sub.strip().lower()
+        if sub in ("", "show"):
+            return self.show_profile(chat_id)
+        if sub == "set":
+            if not rest.strip():
+                return telegram.send("用法：/profile set 換行後貼上完整內容（或直接傳 .md 檔）", chat_id)
+            return telegram.send(self.save_profile(rest), chat_id)
+        if sub == "undo":
+            bak = _profile_backup()
+            if not bak.exists():
+                return telegram.send("沒有上一版可以還原。", chat_id)
+            current = config.PROFILE_PATH.read_text(encoding="utf-8") if config.PROFILE_PATH.exists() else ""
+            config.PROFILE_PATH.write_text(bak.read_text(encoding="utf-8"), encoding="utf-8")
+            if current:
+                bak.write_text(current, encoding="utf-8")
+            db.clear_scores(self.conn)
+            return telegram.send("↩️ 已還原上一版評分規則（再執行一次 /profile undo 可以換回來）。", chat_id)
+        return telegram.send("用法：/profile　/profile set …　/profile undo，或直接傳 .md 檔", chat_id)
+
+    def handle_document(self, chat_id, doc: dict):
+        name = (doc.get("file_name") or "").lower()
+        if not name.endswith((".md", ".txt", ".markdown")):
+            return telegram.send("只接受 .md 或 .txt 檔，用來更新評分規則。", chat_id)
+        try:
+            raw = telegram.download(doc["file_id"], PROFILE_MAX_BYTES)
+            content = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return telegram.send("檔案不是 UTF-8 編碼，沒有更新。", chat_id)
+        except Exception as e:  # noqa: BLE001
+            return telegram.send(f"下載失敗：{esc(e)}", chat_id)
+        return telegram.send(self.save_profile(content), chat_id)
+
     def handle(self, chat_id, text: str):
-        cmd, _, arg = text.strip().partition(" ")
+        m = re.match(r"\s*(\S+)[ \t]*(.*)", text, re.S)
+        cmd, arg = (m.group(1), m.group(2)) if m else ("", "")
         cmd = cmd.split("@")[0].lower().lstrip("/")
         arg = arg.strip()
         reply = lambda t, **k: telegram.send(t, chat_id, **k)  # noqa: E731
@@ -257,6 +347,8 @@ class Bot:
             return reply(self.cmd_watch(arg))
         if cmd == "applied":
             return reply(self.cmd_applied(arg))
+        if cmd == "profile":
+            return self.cmd_profile(chat_id, arg)
         if cmd == "score":
             try:
                 v = float(arg)
@@ -361,8 +453,9 @@ class Bot:
             return
         msg = u.get("message") or {}
         text = msg.get("text") or ""
+        doc = msg.get("document")
         chat_id = str(msg.get("chat", {}).get("id", ""))
-        if not text.startswith("/") or not chat_id:
+        if not chat_id or not (text.startswith("/") or doc):
             return
         if not config.TG_CHAT_ID:
             telegram.send(f"你的 chat id 是 <code>{chat_id}</code>\n請填入 .env 的 TG_CHAT_ID 後重啟服務。", chat_id)
@@ -370,7 +463,10 @@ class Bot:
         if chat_id != config.TG_CHAT_ID:
             log.warning("忽略非擁有者的訊息 chat_id=%s", chat_id)
             return
-        self.handle(chat_id, text)
+        if doc:
+            self.handle_document(chat_id, doc)
+        else:
+            self.handle(chat_id, text)
 
     def run_forever(self):
         if config.TG_CHAT_ID:

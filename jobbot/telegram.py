@@ -51,3 +51,16 @@ def split_blocks(blocks: list[str], limit: int = MAX_LEN - 96) -> list[str]:
     if cur:
         msgs.append(cur)
     return msgs
+
+
+def download(file_id: str, max_bytes: int) -> bytes:
+    """下載使用者傳給 bot 的檔案（Telegram bot 最多可下載 20 MB）。"""
+    info = call("getFile", file_id=file_id)
+    if info.get("file_size", 0) > max_bytes:
+        raise ValueError(f"檔案太大（上限 {max_bytes // 1024} KB）")
+    url = f"https://api.telegram.org/file/bot{config.TG_BOT_TOKEN}/{info['file_path']}"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    if len(r.content) > max_bytes:
+        raise ValueError(f"檔案太大（上限 {max_bytes // 1024} KB）")
+    return r.content
