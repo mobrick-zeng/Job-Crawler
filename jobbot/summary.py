@@ -78,6 +78,8 @@ def build(jobs: list[Job], settings: dict, errors: dict[str, str], skipped: list
             f"📊 抓到 {stats.get('raw', 0)} 筆 → 條件過濾後 {stats.get('passed', 0)} 筆 → "
             f"評分 {settings['score_min']:g} 分以上 {stats.get('kept', 0)} 筆"
         )
+        if stats.get("pending"):
+            foot.append(f"⏳ {stats['pending']} 筆 LinkedIn 職缺只有標題、分數接近門檻，補到內文後重評")
         if stats.get("score_err"):
             foot.append(f"⚠️ 評分：{esc(stats['score_err'])}")
         if stats.get("detail_err"):

@@ -16,7 +16,7 @@ import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, process, salary, scoring, summary, telegram
+from . import config, db, pending, process, salary, scoring, summary, telegram
 from .models import Job
 from .sources import SOURCES, ats, linkedin_detail, linkedin_email
 
@@ -79,26 +79,35 @@ def pipeline(raw: list[Job], settings: dict, conn, today: date, dry: bool):
             passed.append(j)
     stats["passed"] = len(passed)
 
-    # 通過條件的 LinkedIn 職缺再補內文，給評分用
-    ok2, derr2 = linkedin_detail.enrich(passed, budget)
-    stats["detail_err"] = derr2 or derr
-
+    # 先跨平台合併：同一職缺只評一次，LinkedIn 沒內文時可借用 Indeed 等來源的內文
+    passed = process.merge(passed)
     applied = process.applied_index(db.list_applied(conn))
     for j in passed:
         process.tag(j, settings, applied)
-
-    _n, stats["score_err"] = scoring.score_jobs(passed, conn)
+    _n, err1 = scoring.score_jobs(passed, conn)
     floor = settings["score_min"]
+
+    # LinkedIn 只有標題的：分數接近或高於門檻的優先打開職缺頁補內文，再重評
+    cand = [j for j in passed if j.source == "linkedin" and not j.description
+            and (j.score is None or j.score >= floor - config.PENDING_MARGIN)]
+    cand.sort(key=lambda j: -(j.score if j.score is not None else 10))
+    _ok2, derr2 = linkedin_detail.enrich(cand, budget)
+    stats["detail_err"] = derr2 or derr
+    got = [j for j in cand if j.description]
+    for j in got:
+        process.tag(j, settings, applied)
+    _n, err2 = scoring.score_jobs(got, conn)
+    stats["score_err"] = err1 or err2
+
     if scoring.enabled():
         # 有評分時，這次沒評到的（超過單次上限或 API 錯誤）留到下次，不推也不標已讀
         kept = [j for j in passed if j.score is not None and j.score >= floor]
     else:
         kept = passed
     low = [j for j in passed if j.score is not None and j.score < floor]
-    merged = process.merge(kept)
-    stats["kept"] = len(merged)
+    stats["kept"] = len(kept)
     log.info("原始 %d → 條件 %d → 評分後 %d", stats["raw"], stats["passed"], stats["kept"])
-    return merged, low, stats
+    return kept, low, stats
 
 
 def _keys(jobs: list[Job]) -> list[str]:
@@ -114,7 +123,19 @@ def run_daily(args, settings, conn, today) -> int:
     ats_err = db.kv_get(conn, "ats_errors") or []
     if ats_err and not args.source:
         errors["ats"] = "；".join(ats_err)
+    use_pending = args.source in (None, "linkedin", "linkedin_email")
+    if use_pending:  # 上次待補內文的 LinkedIn 職缺再評一次（官網檢查時可能已補到內文）
+        by_uid = {j.uid: j for j in raw}
+        for j in pending.jobs(conn):
+            if j.uid not in by_uid or j.description:
+                by_uid[j.uid] = j
+        raw = list(by_uid.values())
     kept, low, stats = pipeline(raw, settings, conn, today, args.dry_run)
+    if use_pending and not args.dry_run:
+        waiting, low = pending.update(conn, low, settings["score_min"])
+        stats["pending"] = len(waiting)
+    else:
+        stats["pending"] = sum(pending.is_pending(j, settings["score_min"]) for j in low)
     msgs = summary.build(kept, settings, errors, skipped, stats, today)
     if args.dry_run:
         for m in msgs:
@@ -151,6 +172,9 @@ def run_ats(args, settings, conn, today) -> int:
     db.add_history(conn, kept)
     ats.mark_notified(conn, [j.uid for j in kept])
     db.kv_set(conn, "last_ats_run", time.time())
+    n, err = pending.fill(conn)  # 與 LinkedIn 搜尋錯開時段，順便補待評職缺的內文
+    if n or err:
+        log.info("LinkedIn 待補內文：補到 %d 筆 %s", n, err)
     return 0
 
 

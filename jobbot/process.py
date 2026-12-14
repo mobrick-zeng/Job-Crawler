@@ -10,7 +10,8 @@ from .models import Job
 
 COMPANY_SUFFIX = re.compile(
     r"(股份有限公司|有限公司|台灣分公司|分公司|公司|集團|"
-    r"\b(inc|ltd|llc|co|corp|corporation|limited|pte|plc|gmbh|taiwan|branch)\b\.?)",
+    r"\b(inc|ltd|llc|co|corp|corporation|limited|pte|plc|gmbh|taiwan|branch|"
+    r"global|group|holdings?|international|technolog(?:y|ies)|labs?)\b\.?)",
     re.I,
 )
 NON_WORD = re.compile(r"[\W_]+", re.U)
@@ -145,7 +146,10 @@ def _similar(a: Job, b: Job) -> bool:
     ca, cb = norm_company(a.company), norm_company(b.company)
     if not ca or not cb:
         return False
-    if ca != cb and SequenceMatcher(None, ca, cb).ratio() < 0.85:
+    short, long_ = sorted((ca, cb), key=len)
+    same_co = ca == cb or (len(short) >= 5 and long_.startswith(short)) \
+        or SequenceMatcher(None, ca, cb).ratio() >= 0.85  # Bullish ↔ Bullish Global
+    if not same_co:
         return False
     return SequenceMatcher(None, norm_title(a.title), norm_title(b.title)).ratio() >= 0.85
 
@@ -167,6 +171,8 @@ def merge(jobs: list[Job]) -> list[Job]:
                 kept.dup_keys += [j.uid, merge_key(j)]
                 if j.score is not None and (kept.score is None or j.score > kept.score):
                     kept.score, kept.reason, kept.basis = j.score, j.reason, j.basis
+                if not kept.description and j.description:  # 例：LinkedIn 沒內文，借 Indeed 的
+                    kept.description = j.description
                 kept.visa = kept.visa or j.visa
                 kept.applied = kept.applied or j.applied
                 break

@@ -49,6 +49,10 @@ BOT_UA = "job-alert-bot/1.0"  # 官方招募系統 API 用
 # 各來源最短抓取間隔（小時）；LinkedIn 一天一次就好
 SOURCE_MIN_INTERVAL_HOURS = {"linkedin": 20}
 LINKEDIN_DETAIL_MAX = 30   # 每次最多打開幾筆 LinkedIn 職缺頁抓內文
+PENDING_MARGIN = 2.0       # 僅依標題、分數在門檻下 2 分內的 LinkedIn 職缺，先保留待補內文重評
+PENDING_DAYS = 7           # 待補內文最多保留幾天
+PENDING_MAX = 80
+PENDING_FILL_PER_ATS = 10  # 每次官網檢查順便補幾筆內文（錯開 LinkedIn 搜尋的時段）
 
 DEFAULT_SETTINGS = {
     # 主線：海外數位資產職缺（到班、混合、遠端都收）

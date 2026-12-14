@@ -80,7 +80,7 @@ def score_jobs(jobs: list[Job], conn) -> tuple[int, str]:
     todo = []
     for j in jobs:
         cached = db.get_score(conn, j.uid)
-        if cached:
+        if cached and not (cached[2] == "標題" and j.description):  # 先前僅依標題、現在有內文 → 重評
             j.score, j.reason, j.basis = cached
         else:
             todo.append(j)

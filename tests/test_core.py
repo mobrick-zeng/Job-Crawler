@@ -136,6 +136,17 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(kept.score, 8.5)  # 取較高分
         self.assertIn("linkedin:L1", kept.dup_keys)
 
+    def test_company_suffix_and_description_borrow(self):
+        a = job(source="linkedin", source_id="L9", company="Bullish", location="Hong Kong SAR",
+                title="Director, Product Management, Custody as a Service", line="main")
+        b = job(source="indeed", source_id="i9", company="BULLISH GLOBAL", location="Hong Kong",
+                title="Director, Product Management, Custody as a Service", line="main", description="API, SLA")
+        [m] = process.merge([a, b])
+        self.assertEqual(m.source, "linkedin")
+        self.assertEqual(m.description, "API, SLA")
+        self.assertEqual(m.also[0][0], "indeed")
+        self.assertFalse(process._similar(job(company="Bull"), job(company="Bullish")))  # 太短不比前綴
+
     def test_same_role_multiple_locations(self):
         a = job(source="ats", source_id="a", company="CertiK", title="Solutions Consultant", location="Dubai")
         b = job(source="ats", source_id="b", company="CertiK", title="Solutions Consultant", location="Singapore")
@@ -279,6 +290,32 @@ class RetentionTest(unittest.TestCase):
         self.assertEqual(db.search_history(conn, "不存在"), [])
 
 
+class PendingTest(unittest.TestCase):
+    def test_queue_and_fill(self):
+        from jobbot import pending
+        conn = db.connect()
+        near = job(source="linkedin", source_id="111", title="Product Lead", company="X", line="main",
+                   posted=date(2026, 12, 1))
+        far = job(source="linkedin", source_id="222", title="Intern", company="Y", line="main")
+        rich = job(source="linkedin", source_id="333", title="PM", company="Z", line="main", description="d")
+        near.score, far.score, rich.score = 6.0, 3.0, 6.5
+        waiting, low = pending.update(conn, [far, near, rich], 7.0)
+        self.assertEqual([j.uid for j in waiting], ["linkedin:111"])
+        self.assertEqual({j.uid for j in low}, {"linkedin:222", "linkedin:333"})
+        self.assertEqual(pending.jobs(conn)[0].posted, date(2026, 12, 1))
+
+        def fake_enrich(jobs, limit):
+            for j in jobs[:limit]:
+                j.description = "filled"
+            return len(jobs[:limit]), ""
+        with mock.patch.object(linkedin_detail, "enrich", fake_enrich):
+            self.assertEqual(pending.fill(conn), (1, ""))
+        self.assertEqual(pending.jobs(conn)[0].description, "filled")
+        with mock.patch.object(config, "PENDING_DAYS", 0):  # 過期 → 視為低分
+            waiting, low = pending.update(conn, [near], 7.0)
+        self.assertEqual((waiting, [j.uid for j in low]), ([], ["linkedin:111"]))
+
+
 class ScoringTest(unittest.TestCase):
     def test_disabled_without_key(self):
         self.assertFalse(scoring.enabled())
@@ -314,6 +351,10 @@ class ScoringTest(unittest.TestCase):
             scoring.score_jobs(again, conn)  # 走快取
             self.assertEqual(len(calls), 1)
             self.assertEqual(again[0].score, 4.5)
+            richer = [job(source_id="s1", description="now with description")]
+            scoring.score_jobs(richer, conn)  # 先前僅依標題、現在有內文 → 重評
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(richer[0].basis, "內文")
         Path(os.environ["PROFILE_PATH"]).unlink()
 
 
