@@ -1,0 +1,18 @@
+{
+  "main": {
+    "keywords": ["\"digital assets\" AND custody"],
+    "regions": ["Singapore", "United Arab Emirates", "Hong Kong", "Japan", "Australia"],
+    "salary_min_year_twd": 0
+  },
+  "backup": {
+    "keywords": ["Senior Product Manager"],
+    "salary_min_year_twd": 1500000
+  },
+  "exclude": [],
+  "conflicts": [],
+  "watch": [
+    {"ats": "lever", "slug": "example", "name": "Example Co"}
+  ],
+  "score_min": 7.0,
+  "time": "09:00"
+}

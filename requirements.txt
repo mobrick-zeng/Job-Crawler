@@ -1,0 +1,4 @@
+requests>=2.31
+tzdata>=2024.1
+python-jobspy>=1.5,<2
+anthropic>=1,<2

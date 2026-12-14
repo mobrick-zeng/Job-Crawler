@@ -1,0 +1,335 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import date
+from email.message import EmailMessage
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+_TMP = Path(tempfile.mkdtemp())
+os.environ["DB_PATH"] = str(_TMP / "t.db")
+os.environ["SEED_PATH"] = str(_TMP / "none.json")
+os.environ["PROFILE_PATH"] = str(_TMP / "profile.md")
+os.environ["TG_CHAT_ID"] = "42"
+os.environ["TG_BOT_TOKEN"] = "x"
+os.environ.pop("ANTHROPIC_API_KEY", None)
+
+from jobbot import config, db, process, salary, scoring, summary  # noqa: E402
+from jobbot.models import Job  # noqa: E402
+from jobbot.sources import ats, cake, linkedin_detail, linkedin_email, s104  # noqa: E402
+
+RATES = {"TWD": 1.0, "USD": 32.0, "SGD": 24.0}
+
+
+def settings(**kw):
+    s = json.loads(json.dumps(config.DEFAULT_SETTINGS))
+    s["main"]["keywords"] = ["digital assets"]
+    s["backup"]["keywords"] = ["資深產品經理"]
+    for k, v in kw.items():
+        if isinstance(v, dict):
+            s[k].update(v)
+        else:
+            s[k] = v
+    return s
+
+
+def job(**kw):
+    base = dict(source="104", source_id="1", title="資深產品經理", company="好公司股份有限公司",
+                url="https://x/1", remote="onsite", line="backup")
+    base.update(kw)
+    return Job(**base)
+
+
+class SalaryTest(unittest.TestCase):
+    def test_usd_yearly_to_twd_month(self):
+        j = job(salary_min=120000, salary_max=150000, salary_currency="USD", salary_interval="yearly")
+        salary.normalize(j, RATES)
+        self.assertAlmostEqual(j.month_twd_min, 320000)
+        self.assertIn("原 USD", salary.describe(j))
+        self.assertIn("年 384萬", salary.describe(j))
+
+    def test_notes(self):
+        self.assertEqual(salary.describe(job(salary_note="面議")), "薪資面議")
+        self.assertIn("未換算", salary.describe(job(salary_note="$200K - $250K")))
+
+
+class FilterTest(unittest.TestCase):
+    def test_backup_level(self):
+        s = settings()
+        self.assertTrue(process.passes(job(title="資深產品經理"), s)[0])
+        self.assertTrue(process.passes(job(title="Senior Product Manager"), s)[0])
+        self.assertEqual(process.passes(job(title="產品經理"), s), (False, "職級"))
+        self.assertFalse(process.passes(job(title="Seniority Analyst"), s)[0])  # 整字比對
+
+    def test_salary_year_floor(self):
+        s = settings()  # 備案線 150 萬
+        low = job(salary_min=80000, salary_max=100000, salary_interval="monthly")
+        ok = job(salary_min=100000, salary_max=140000, salary_interval="monthly")
+        unk = job()
+        for j in (low, ok, unk):
+            salary.normalize(j, RATES)
+        self.assertEqual(process.passes(low, s), (False, "薪資"))
+        self.assertTrue(process.passes(ok, s)[0])
+        self.assertTrue(process.passes(unk, s)[0])
+        s["include_unknown_salary"] = False
+        self.assertFalse(process.passes(unk, s)[0])
+
+    def test_main_has_no_level_filter_and_exclude(self):
+        s = settings(exclude=["範例銀行", "Acme Bank"])
+        self.assertTrue(process.passes(job(line="main", title="Product Manager, Digital Assets"), s)[0])
+        self.assertFalse(process.passes(job(company="範例銀行股份有限公司"), s)[0])
+        self.assertFalse(process.passes(job(line="main", title="PM", company="Acme Bank Taiwan"), s)[0])
+
+    def test_age(self):
+        old = job(posted=date(2026, 1, 1))
+        self.assertEqual(process.passes(old, settings(), today=date(2026, 12, 14)), (False, "過舊"))
+        old_ats = job(source="ats", line="main", posted=date(2026, 1, 1))
+        self.assertTrue(process.passes(old_ats, settings(), today=date(2026, 12, 14))[0])
+
+    def test_classify(self):
+        a = job(line="", location="Taipei City, Taiwan", remote="onsite")
+        b = job(line="", location="Singapore")
+        c = job(line="", location="Taiwan", remote="full")
+        for j in (a, b, c):
+            process.classify(j)
+        self.assertEqual((a.line, b.line, c.line), ("backup", "main", "main"))
+
+
+class TagTest(unittest.TestCase):
+    def test_visa_and_conflicts_and_applied(self):
+        s = settings(conflicts=["BitGo", "TRM"])
+        pos = job(line="main", company="BitGo Inc.",
+                  description="We offer visa sponsorship and relocation support for the right candidate.")
+        neg = job(line="main", company="Strumpet",  # 不應誤判為 TRM
+                  description="Candidates must have the right to work in Singapore. We are unable to sponsor visas.")
+        applied = process.applied_index([("https://x/1", "", "", 1765700000)])
+        process.tag(pos, s, applied)
+        process.tag(neg, s, {})
+        self.assertTrue(pos.visa.startswith("+"))
+        self.assertTrue(neg.visa.startswith("-"))
+        self.assertEqual(pos.conflicts, ["BitGo"])
+        self.assertEqual(neg.conflicts, [])
+        self.assertTrue(pos.applied)
+
+    def test_norm_url_linkedin(self):
+        self.assertEqual(process.norm_url("https://www.linkedin.com/jobs/view/senior-pm-at-x-4012345678/?trk=a"),
+                         "linkedin:4012345678")
+        self.assertEqual(process.norm_url("https://www.linkedin.com/comm/jobs/view/4012345678"), "linkedin:4012345678")
+
+
+class MergeTest(unittest.TestCase):
+    def test_cross_source_merge(self):
+        a = job(source="linkedin", source_id="L1", company="Good Company Inc.", title="Senior Product Manager")
+        b = job(source="104", source_id="9", company="Good Company", title="Senior Product Manager (Taipei)",
+                salary_min=120000, salary_interval="monthly")
+        c = job(source="cake", source_id="c", company="Other", title="Senior Product Manager")
+        a.score, a.reason = 8.5, "對口"
+        for j in (a, b, c):
+            salary.normalize(j, RATES)
+        out = process.merge([a, b, c])
+        self.assertEqual(len(out), 2)
+        kept = [j for j in out if j.company.startswith("Good")][0]
+        self.assertEqual(kept.source, "104")
+        self.assertEqual(kept.also[0][0], "linkedin")
+        self.assertEqual(kept.score, 8.5)  # 取較高分
+        self.assertIn("linkedin:L1", kept.dup_keys)
+
+    def test_same_role_multiple_locations(self):
+        a = job(source="ats", source_id="a", company="CertiK", title="Solutions Consultant", location="Dubai")
+        b = job(source="ats", source_id="b", company="CertiK", title="Solutions Consultant", location="Singapore")
+        [m] = process.merge([a, b])
+        self.assertEqual(m.location, "Dubai / Singapore")
+        self.assertIn("ats:b", m.dup_keys)
+
+
+class SummaryTest(unittest.TestCase):
+    def test_sections_split_escape(self):
+        jobs = [job(source_id=str(i), title=f"<Senior> {i} " + "x" * 80, line="main" if i % 2 else "backup",
+                    score=7 + (i % 3)) for i in range(120)]
+        msgs = summary.build(jobs, settings(max_items=120), {"linkedin": "429"}, [],
+                             {"raw": 300, "passed": 150, "kept": 120}, date(2026, 12, 14))
+        self.assertGreater(len(msgs), 1)
+        self.assertTrue(all(len(m) <= 4096 for m in msgs))
+        self.assertIn("&lt;Senior&gt;", msgs[0])
+        self.assertIn("主線", msgs[0])
+        self.assertIn("LinkedIn：429", msgs[-1])
+        self.assertIn("抓到 300 筆", msgs[-1])
+
+    def test_ats_message(self):
+        msgs = summary.build_ats([job(line="main", source="ats", score=8)], [("CertiK", "Lead PM", "https://u")], [])
+        self.assertIn("官方職缺頁新職缺", msgs[0])
+        self.assertIn("已下架", msgs[0])
+        self.assertEqual(summary.build_ats([], [], ["x"]), [])
+
+
+class ParserTest(unittest.TestCase):
+    def test_104_item(self):
+        item = {"jobNo": "abc", "jobName": "資深產品經理", "custName": "某公司",
+                "link": {"job": "https://www.104.com.tw/job/abc"}, "salaryLow": 120000,
+                "salaryHigh": 9999999, "salaryType": 50, "remoteWorkType": 0, "appearDate": "20261213",
+                "description": "負責 B2B 產品"}
+        j = s104._parse(item, "py")
+        self.assertEqual((j.line, j.salary_min, j.salary_max, j.description), ("backup", 120000, None, "負責 B2B 產品"))
+
+    def test_cake_next_data(self):
+        data = {"props": {"x": [{"title": "Senior PM", "path": "spm", "page": {"name": "Cake Co", "path": "cakeco"},
+                                 "salary_min": "100000", "salary_type": "per_month"}]}}
+        html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
+        [j] = cake.parse_html(html, "py")
+        self.assertEqual((j.line, j.url), ("backup", "https://www.cake.me/companies/cakeco/jobs/spm"))
+
+    def test_linkedin_email(self):
+        msg = EmailMessage()
+        msg["Subject"] = "Digital assets: new jobs"
+        msg.set_content("plain")
+        msg.add_alternative(
+            '<a href="https://www.linkedin.com/comm/jobs/view/4011111111/?trk=x">Senior PM, Digital Assets</a>'
+            '<a href="https://www.linkedin.com/comm/jobs/view/4011111111/?trk=y">View job</a>'
+            '<a href="https://www.linkedin.com/comm/jobs/view/4022222222">Custody Lead</a>'
+            '<a href="https://www.linkedin.com/comm/jobs/search">See all jobs</a>', subtype="html")
+        jobs = {j.source_id: j for j in linkedin_email.parse_message(msg.as_bytes())}
+        self.assertEqual(set(jobs), {"4011111111", "4022222222"})
+        self.assertEqual(jobs["4011111111"].title, "Senior PM, Digital Assets")
+        self.assertEqual(jobs["4011111111"].uid, "linkedin:4011111111")
+
+    def test_linkedin_detail(self):
+        page = ('<h2 class="top-card-layout__title topcard__title">Head of Custody</h2>'
+                '<a class="topcard__org-name-link topcard__flavor--black-link" href="#"> Zodia </a>'
+                '<span class="topcard__flavor topcard__flavor--bullet"> Singapore </span>'
+                '<div class="show-more-less-html__markup">We <b>sponsor</b> visas.<br>Apply now</div>')
+        d = linkedin_detail.parse_detail(page)
+        self.assertEqual((d["title"], d["company"], d["location"]), ("Head of Custody", "Zodia", "Singapore"))
+        self.assertIn("Apply now", d["description"])
+
+    def test_watch_url_parsing(self):
+        p = ats.parse_watch_arg
+        self.assertEqual(p("https://jobs.lever.co/certik/90a1766e"), ("lever", "certik"))
+        self.assertEqual(p("https://job-boards.greenhouse.io/fireblocks/jobs/123"), ("greenhouse", "fireblocks"))
+        self.assertEqual(p("https://jobs.ashbyhq.com/elliptic"), ("ashby", "elliptic"))
+        self.assertEqual(p("lever nium"), ("lever", "nium"))
+        self.assertIsNone(p("https://example.com/jobs"))
+
+
+class AtsTest(unittest.TestCase):
+    def test_new_and_closed(self):
+        conn = db.connect()
+        s = settings(watch=[{"ats": "lever", "slug": "co", "name": "Co"}], watch_filter=["product"])
+        lever_jobs = [
+            {"id": "a", "text": "Product Lead, Digital Assets", "hostedUrl": "https://jobs.lever.co/co/a",
+             "categories": {"location": "Singapore"}, "workplaceType": "hybrid", "createdAt": 1765600000000,
+             "descriptionPlain": "Visa sponsorship available", "lists": [], "additionalPlain": "",
+             "salaryRange": {"min": 150000, "max": 200000, "currency": "SGD", "interval": "per-year-salary"}},
+            {"id": "b", "text": "Backend Engineer", "hostedUrl": "https://jobs.lever.co/co/b", "categories": {}},
+        ]
+        with mock.patch.object(ats, "_get", return_value=lever_jobs):
+            new, errs, closed = ats.check(s, conn)
+        self.assertEqual([j.title for j in new], ["Product Lead, Digital Assets"])
+        j = new[0]
+        self.assertEqual((j.remote, j.salary_interval, j.salary_currency), ("hybrid", "yearly", "SGD"))
+        ats.mark_notified(conn, [j.uid])
+        with mock.patch.object(ats, "_get", return_value=lever_jobs[1:]):
+            new2, _, closed2 = ats.check(s, conn)
+        self.assertEqual(new2, [])
+        # 沒有評分時，第一次看到的公司只建立基準
+        s2 = settings(watch=[{"ats": "lever", "slug": "other", "name": "O"}], watch_filter=["product"])
+        with mock.patch.object(ats, "_get", return_value=lever_jobs):
+            base, _, _ = ats.check(s2, conn, include_first=False)
+            again, _, _ = ats.check(s2, conn, include_first=False)
+        self.assertEqual((len(base), len(again)), (0, 1))
+        self.assertEqual(closed2, [("Co", "Product Lead, Digital Assets", "https://jobs.lever.co/co/a")])
+
+
+class ScoringTest(unittest.TestCase):
+    def test_disabled_without_key(self):
+        self.assertFalse(scoring.enabled())
+        self.assertEqual(scoring.score_jobs([job()], db.connect()), (0, ""))
+
+    def test_scores_parsed_and_cached(self):
+        Path(os.environ["PROFILE_PATH"]).write_text("profile", encoding="utf-8")
+        jobs = [job(source_id="s1"), job(source_id="s2", description="desc")]
+        calls = []
+
+        class FakeMessages:
+            def create(self, **kw):
+                calls.append(kw)
+                payload = json.loads(kw["messages"][0]["content"])
+                res = [{"id": x["id"], "score": 8.0 if x["id"].endswith("2") else 4.5, "reason": "理由"}
+                       for x in payload["jobs"]]
+                return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(cache_read_input_tokens=0),
+                                       content=[SimpleNamespace(type="text", text=json.dumps({"results": res}))])
+
+        import anthropic
+        conn = db.connect()
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), \
+             mock.patch.object(anthropic, "Anthropic", lambda: SimpleNamespace(messages=FakeMessages())):
+            n, err = scoring.score_jobs(jobs, conn)
+            self.assertEqual((n, err), (2, ""))
+            self.assertEqual([j.score for j in jobs], [4.5, 8.0])
+            self.assertEqual(jobs[1].basis, "內文")
+            kw = calls[0]
+            self.assertEqual(kw["model"], config.CLAUDE_MODEL)
+            self.assertEqual(kw["output_config"]["format"]["type"], "json_schema")
+            self.assertIn("cache_control", kw["system"][0])
+            again = [job(source_id="s1")]
+            scoring.score_jobs(again, conn)  # 走快取
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(again[0].score, 4.5)
+        Path(os.environ["PROFILE_PATH"]).unlink()
+
+
+class BotTest(unittest.TestCase):
+    def setUp(self):
+        from jobbot import bot
+        self.bot_mod = bot
+        self.sent = []
+        self.p = mock.patch.object(bot.telegram, "send", lambda t, c=None, **k: self.sent.append(t))
+        self.p.start()
+        self.b = bot.Bot()
+
+    def tearDown(self):
+        self.p.stop()
+
+    def test_parse_money(self):
+        pm = self.bot_mod.parse_money
+        self.assertEqual(pm("150萬"), 1500000)
+        self.assertEqual(pm("1.5m"), 1500000)
+        self.assertEqual(pm("80k"), 80000)
+        self.assertIsNone(pm("abc"))
+
+    def test_commands(self):
+        h = lambda t: self.b.handle("42", t)  # noqa: E731
+        h('/kw main add "digital assets" AND custody, stablecoin')
+        h("/kw main del stablecoin")
+        h("/kw backup add 資深產品經理")
+        h("/salary backup 160萬")
+        h("/region add Malaysia")
+        h("/exclude add 範例銀行, 測試金控")
+        h("/score 6.5")
+        h("/time 8:30")
+        s = db.load_settings(self.b.conn)
+        self.assertEqual(s["main"]["keywords"], ['"digital assets" AND custody'])
+        self.assertEqual(s["backup"]["keywords"], ["資深產品經理"])
+        self.assertEqual(s["backup"]["salary_min_year_twd"], 1600000)
+        self.assertIn("Malaysia", s["main"]["regions"])
+        self.assertEqual((s["exclude"], s["score_min"], s["time"]), (["範例銀行", "測試金控"], 6.5, "08:30"))
+        h("/settings")
+        self.assertIn("備案線", self.sent[-1])
+
+    def test_watch_and_applied(self):
+        with mock.patch.object(self.bot_mod, "fetch_board", return_value=[job()] * 3):
+            self.b.handle("42", "/watch add https://jobs.lever.co/certik CertiK")
+        self.assertIn("目前共 3 個職缺", self.sent[-1])
+        s = db.load_settings(self.b.conn)
+        self.assertEqual(s["watch"][-1], {"ats": "lever", "slug": "certik", "name": "CertiK"})
+        self.b.handle("42", "/applied https://jobs.lever.co/certik/abc CertiK Lead PM")
+        self.assertEqual(db.list_applied(self.b.conn)[0][2], "CertiK Lead PM")
+
+    def test_ignores_strangers(self):
+        self.b.process_update({"update_id": 1, "message": {"text": "/kw main add hack", "chat": {"id": 7}}})
+        self.assertEqual(self.sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

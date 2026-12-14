@@ -1,0 +1,19 @@
+[Unit]
+Description=Job alert Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=__DIR__/.venv/bin/python -m jobbot.bot
+Restart=always
+RestartSec=30
+# 記憶體保護：常駐 bot 約 30MB，每日抓取子程序尖峰約 150–250MB
+MemoryHigh=350M
+MemoryMax=450M
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

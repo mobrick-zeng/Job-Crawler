@@ -1,0 +1,79 @@
+"""環境設定：從 .env 與環境變數讀取。"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+_load_dotenv(ROOT / ".env")
+
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+DB_PATH = ROOT / os.environ.get("DB_PATH", "data/jobbot.db")
+TZ_NAME = os.environ.get("TZ_NAME", "Asia/Taipei")
+
+# 個人化檔案（都在 data/，不進 git）
+PROFILE_PATH = ROOT / os.environ.get("PROFILE_PATH", "data/profile.md")
+SEED_PATH = ROOT / os.environ.get("SEED_PATH", "data/seed_settings.json")
+
+# Claude 評分（ANTHROPIC_API_KEY 未設定時跳過評分）
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+SCORE_BATCH = 8            # 每次 API 呼叫評幾筆
+SCORE_MAX_PER_RUN = 200    # 單次執行最多評幾筆（成本保護）
+
+# LinkedIn Job Alert 信箱
+IMAP_HOST = os.environ.get("IMAP_HOST", "imap.gmail.com")
+IMAP_USER = os.environ.get("IMAP_USER", "")
+IMAP_PASSWORD = os.environ.get("IMAP_PASSWORD", "")
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+USER_AGENT = BROWSER_UA
+BOT_UA = "job-alert-bot/1.0"  # 官方招募系統 API 用
+
+# 各來源最短抓取間隔（小時）；LinkedIn 一天一次就好
+SOURCE_MIN_INTERVAL_HOURS = {"linkedin": 20}
+LINKEDIN_DETAIL_MAX = 30   # 每次最多打開幾筆 LinkedIn 職缺頁抓內文
+
+DEFAULT_SETTINGS = {
+    # 主線：海外數位資產職缺（到班、混合、遠端都收）
+    "main": {
+        "keywords": [],
+        "regions": ["Singapore", "United Arab Emirates", "Hong Kong", "Japan", "Australia"],
+        "salary_min_year_twd": 0,
+    },
+    # 備案線：台灣到班
+    "backup": {
+        "keywords": [],
+        "salary_min_year_twd": 1500000,
+        "levels": ["senior", "sr", "lead", "head", "principal", "director", "vp",
+                   "vice president", "chief", "資深", "主管", "總監", "協理", "處長", "副總", "高級"],
+    },
+    "exclude": [],          # 標題或公司含這些字就排除（例如現有客戶）
+    "conflicts": [],        # 合作或競品廠商：不排除，只標註
+    "include_unknown_salary": True,
+    "score_min": 7.0,
+    "sources": {"104": True, "cake": True, "indeed": True, "linkedin": True, "linkedin_email": True},
+    "watch": [],            # [{"ats": "lever", "slug": "certik", "name": "CertiK"}]
+    "watch_filter": ["product", "solution", "digital asset", "custody", "token", "stablecoin",
+                     "blockchain", "presales", "pre-sales", "consult", "partnership", "business analyst"],
+    "watch_hours": 3,
+    "time": "09:00",
+    "max_items": 40,
+    "max_age_days": 7,
+}

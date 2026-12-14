@@ -1,0 +1,181 @@
+"""爬取＋評分＋推送。由 bot 依排程啟動為子程序，也可手動執行。
+
+    python -m jobbot.run                         # 每日摘要（104/Cake/Indeed/LinkedIn/Job Alert 信）
+    python -m jobbot.run --mode ats              # 檢查官方職缺頁，有新職缺或下架就即時通知
+    python -m jobbot.run --dry-run               # 只印出結果，不推送、不記錄
+    python -m jobbot.run --source 104 --dry-run  # 只測單一來源
+    python -m jobbot.run --force                 # 忽略 LinkedIn 的 20 小時間隔
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import logging
+import sys
+import time
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+from . import config, db, process, salary, scoring, summary, telegram
+from .models import Job
+from .sources import SOURCES, ats, linkedin_detail, linkedin_email
+
+log = logging.getLogger("jobbot.run")
+
+
+def collect(settings: dict, conn, only: str | None, force: bool, dry: bool):
+    all_jobs, errors, skipped = {}, {}, []
+    last_runs = db.kv_get(conn, "last_source_run", {}) or {}
+    for src, fn in SOURCES.items():
+        if only and src != only:
+            continue
+        if not only and not settings["sources"].get(src, True):
+            continue
+        min_h = config.SOURCE_MIN_INTERVAL_HOURS.get(src, 0)
+        if min_h and not force and not dry and time.time() - last_runs.get(src, 0) < min_h * 3600:
+            skipped.append(src)
+            continue
+        try:
+            if src == "linkedin_email":
+                jobs, partial = linkedin_email.collect(settings, conn, dry)
+            else:
+                jobs, partial = fn(settings)
+        except Exception as e:  # noqa: BLE001
+            log.exception("%s 失敗", src)
+            jobs, partial = [], [f"{type(e).__name__}: {e}"]
+        for j in jobs:
+            all_jobs.setdefault(j.uid, j)
+        log.info("%s：取得 %d 筆，錯誤 %d", src, len(jobs), len(partial))
+        if partial:
+            errors[src] = "；".join(partial)
+        if jobs and not dry:
+            last_runs[src] = time.time()
+    if not dry:
+        db.kv_set(conn, "last_source_run", last_runs)
+    return list(all_jobs.values()), errors, skipped
+
+
+def pipeline(raw: list[Job], settings: dict, conn, today: date, dry: bool):
+    """過濾 → 補內文 → 標註 → 評分 → 合併。回傳 (保留的職缺, 低分職缺, 統計)。"""
+    stats = {"raw": len(raw)}
+    rates = salary.get_rates(conn)
+    if not dry:
+        raw = [j for j in raw if not db.is_seen(conn, [j.uid])]
+
+    # Job Alert 信只有 job id，先補齊職稱／公司／地點
+    budget = config.LINKEDIN_DETAIL_MAX
+    first = [j for j in raw if j.source == "linkedin" and not j.company]
+    ok, derr = linkedin_detail.enrich(first, budget)
+    budget -= len(first[:budget])
+
+    passed = []
+    for j in raw:
+        if not j.title:
+            continue
+        salary.normalize(j, rates)
+        process.classify(j)
+        keep, _why = process.passes(j, settings, today)
+        if keep and (dry or not db.is_seen(conn, [process.merge_key(j)])):
+            passed.append(j)
+    stats["passed"] = len(passed)
+
+    # 通過條件的 LinkedIn 職缺再補內文，給評分用
+    ok2, derr2 = linkedin_detail.enrich(passed, budget)
+    stats["detail_err"] = derr2 or derr
+
+    applied = process.applied_index(db.list_applied(conn))
+    for j in passed:
+        process.tag(j, settings, applied)
+
+    _n, stats["score_err"] = scoring.score_jobs(passed, conn)
+    floor = settings["score_min"]
+    if scoring.enabled():
+        # 有評分時，這次沒評到的（超過單次上限或 API 錯誤）留到下次，不推也不標已讀
+        kept = [j for j in passed if j.score is not None and j.score >= floor]
+    else:
+        kept = passed
+    low = [j for j in passed if j.score is not None and j.score < floor]
+    merged = process.merge(kept)
+    stats["kept"] = len(merged)
+    log.info("原始 %d → 條件 %d → 評分後 %d", stats["raw"], stats["passed"], stats["kept"])
+    return merged, low, stats
+
+
+def _keys(jobs: list[Job]) -> list[str]:
+    return [k for j in jobs for k in (j.uid, process.merge_key(j), *j.dup_keys)]
+
+
+def run_daily(args, settings, conn, today) -> int:
+    if not (settings["main"]["keywords"] or settings["backup"]["keywords"]):
+        msg = "還沒有設定關鍵字，請先用 /kw main add 或 /kw backup add"
+        print(msg) if args.dry_run else telegram.send(msg)
+        return 0
+    raw, errors, skipped = collect(settings, conn, args.source, args.force, args.dry_run)
+    ats_err = db.kv_get(conn, "ats_errors") or []
+    if ats_err and not args.source:
+        errors["ats"] = "；".join(ats_err)
+    kept, low, stats = pipeline(raw, settings, conn, today, args.dry_run)
+    msgs = summary.build(kept, settings, errors, skipped, stats, today)
+    if args.dry_run:
+        for m in msgs:
+            print(m, "\n" + "=" * 40)
+        return 0
+    for m in msgs:
+        telegram.send(m)
+    shown = sorted(kept, key=lambda j: -(j.score or 5))[: settings.get("max_items", 40)]
+    db.mark_seen(conn, _keys(shown) + _keys(low))
+    db.prune_seen(conn)
+    db.kv_set(conn, "last_run", {"date": today.isoformat(), "ts": time.time(), "count": len(kept)})
+    return 0
+
+
+def run_ats(args, settings, conn, today) -> int:
+    if not settings["watch"]:
+        print("沒有監看中的官方職缺頁") if args.dry_run else None
+        return 0
+    new, errors, closed = ats.check(settings, conn, args.dry_run, include_first=scoring.enabled() or args.dry_run)
+    kept, low, _stats = pipeline(new, settings, conn, today, args.dry_run)
+    kept = kept[: settings.get("max_items", 40)]
+    msgs = summary.build_ats(kept, closed, errors)
+    if args.dry_run:
+        for m in msgs or ["（沒有新職缺或下架）"]:
+            print(m, "\n" + "=" * 40)
+        if errors:
+            print("錯誤：", errors)
+        return 0
+    db.kv_set(conn, "ats_errors", errors)
+    for m in msgs:
+        telegram.send(m)
+    db.mark_seen(conn, _keys(kept) + _keys(low))
+    ats.mark_notified(conn, [j.uid for j in kept])
+    db.kv_set(conn, "last_ats_run", time.time())
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["daily", "ats"], default="daily")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--source", choices=list(SOURCES))
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(config.DB_PATH.parent / "run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.warning("已有一個爬取程序在執行，略過")
+        return 1
+
+    conn = db.connect()
+    settings = db.load_settings(conn)
+    today = datetime.now(ZoneInfo(config.TZ_NAME)).date()
+    if args.mode == "ats":
+        return run_ats(args, settings, conn, today)
+    return run_daily(args, settings, conn, today)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
