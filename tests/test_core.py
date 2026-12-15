@@ -452,7 +452,8 @@ class PendingTest(unittest.TestCase):
         far = job(source="linkedin", source_id="222", title="Intern", company="Y", line="main")
         rich = job(source="linkedin", source_id="333", title="PM", company="Z", line="main", description="d")
         near.score, far.score, rich.score = 6.0, 3.0, 6.5
-        waiting, low = pending.update(conn, [far, near, rich], 7.0)
+        waiting, low, expired = pending.update(conn, [far, near, rich], 7.0)
+        self.assertEqual(expired, [])
         self.assertEqual([j.uid for j in waiting], ["linkedin:111"])
         self.assertEqual({j.uid for j in low}, {"linkedin:222", "linkedin:333"})
         self.assertEqual(pending.jobs(conn)[0].posted, date(2026, 12, 1))
@@ -464,9 +465,35 @@ class PendingTest(unittest.TestCase):
         with mock.patch.object(linkedin_detail, "enrich", fake_enrich):
             self.assertEqual(pending.fill(conn), (1, ""))
         self.assertEqual(pending.jobs(conn)[0].description, "filled")
-        with mock.patch.object(config, "PENDING_DAYS", 0):  # 過期 → 視為低分
-            waiting, low = pending.update(conn, [near], 7.0)
-        self.assertEqual((waiting, [j.uid for j in low]), ([], ["linkedin:111"]))
+        with mock.patch.object(config, "PENDING_DAYS", 0):  # 過期 → 標已讀，但列給使用者確認，不靜默丟掉
+            waiting, low, expired = pending.update(conn, [near], 7.0)
+        self.assertEqual((waiting, [j.uid for j in low], [j.uid for j in expired]),
+                         ([], ["linkedin:111"], ["linkedin:111"]))
+
+    def test_unscored_queued_then_listed(self):
+        from jobbot import pending
+        conn = db.connect()
+        a = job(source="linkedin_email", source_id="9", title="Head of Tokenization", url="https://li/9")
+        waiting, low, expired = pending.update(conn, [], 7.0, unscored=[a])
+        self.assertEqual(([j.uid for j in waiting], low, expired), (["linkedin_email:9"], [], []))
+        with mock.patch.object(config, "PENDING_DAYS", 0):
+            _w, low, expired = pending.update(conn, [], 7.0, unscored=[a])
+        self.assertEqual([j.uid for j in expired], ["linkedin_email:9"])
+        block = summary.expired_block(expired)
+        self.assertIn('<a href="https://li/9">Head of Tokenization</a>', block)
+        self.assertIn("未評分", block)
+
+    def test_queued_jobs_skip_age_filter(self):
+        from jobbot import run
+        conn = db.connect()
+        today = date(2026, 12, 15)
+        old_q = job(source="linkedin", source_id="1", title="Senior PM", posted=date(2026, 12, 1), description="d")
+        old_new = job(source="linkedin", source_id="2", title="Senior PM 2", posted=date(2026, 12, 1), description="d")
+        s = settings()
+        with mock.patch.object(salary, "get_rates", lambda c: {}):
+            kept, low, unscored, stats = run.pipeline([old_q, old_new], s, conn, today, False,
+                                                      frozenset({"linkedin:1"}))
+        self.assertEqual([j.uid for j in kept], ["linkedin:1"])  # 評分未啟用時通過條件即保留
 
 
 class ScoringTest(unittest.TestCase):

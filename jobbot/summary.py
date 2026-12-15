@@ -62,8 +62,23 @@ def _sections(jobs: list[Job], labels: dict | None = None) -> list[str]:
     return blocks
 
 
+EXPIRED_SHOW = 30
+
+
+def expired_block(jobs: list[Job]) -> str:
+    """待補佇列裡等太久仍沒補到內文（或沒評到分）的職缺：列出連結，請使用者自己點開確認。"""
+    lines = [f"👀 <b>只有標題、可能相關</b>（{len(jobs)}）— 一直補不到內文或評不到分，請自行點開確認"]
+    for j in jobs[:EXPIRED_SHOW]:
+        score = f"⭐{j.score:.1f}（僅依標題）" if j.score is not None else "未評分"
+        who = f"｜{esc(j.company)}" if j.company else ""
+        lines.append(f'• <a href="{esc(j.url)}">{esc(j.title)}</a>{who}｜{score}')
+    if len(jobs) > EXPIRED_SHOW:
+        lines.append(f"…另 {len(jobs) - EXPIRED_SHOW} 筆未列出")
+    return "\n".join(lines)
+
+
 def build(jobs: list[Job], settings: dict, errors: dict[str, str], skipped: list[str],
-          stats: dict | None = None, today: date | None = None) -> list[str]:
+          stats: dict | None = None, today: date | None = None, expired: list[Job] | None = None) -> list[str]:
     today = today or date.today()
     max_items = settings.get("max_items", 40)
     shown = _sorted(jobs)[:max_items]
@@ -74,6 +89,8 @@ def build(jobs: list[Job], settings: dict, errors: dict[str, str], skipped: list
     blocks = [head] + _sections(shown, settings.get("labels"))
     if not jobs:
         blocks.append("今天沒有符合條件的新職缺。")
+    if expired:
+        blocks.append(expired_block(expired))
 
     foot = []
     if stats:
@@ -82,7 +99,7 @@ def build(jobs: list[Job], settings: dict, errors: dict[str, str], skipped: list
             f"評分 {settings['score_min']:g} 分以上 {stats.get('kept', 0)} 筆"
         )
         if stats.get("pending"):
-            foot.append(f"⏳ {stats['pending']} 筆 LinkedIn 職缺只有標題、分數接近門檻，補到內文後重評")
+            foot.append(f"⏳ {stats['pending']} 筆職缺等補內文或重新評分（LinkedIn 只有標題、分數接近門檻，或這次沒評到分）")
         if stats.get("score_err"):
             foot.append(f"⚠️ 評分：{esc(stats['score_err'])}")
         if stats.get("detail_err"):

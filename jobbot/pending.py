@@ -2,7 +2,8 @@
 
 LinkedIn 搜尋完立刻去開職缺頁，常被 429 擋住。僅依標題評分、分數接近門檻的職缺
 先不判定為低分，存在這裡；之後每次官網檢查（與 LinkedIn 搜尋錯開時段）順便補幾筆內文，
-下一次日報再用內文重評。超過 PENDING_DAYS 天仍沒補到，就照標題分數處理。
+下一次日報再用內文重評。評分失敗（API 錯誤、超過單次上限）的職缺也放這裡，下次重評。
+超過 PENDING_DAYS 天仍沒結果（或佇列滿了）的不靜默丟掉：回傳給日報列在「👀 只有標題、可能相關」。
 """
 from __future__ import annotations
 
@@ -47,18 +48,27 @@ def is_pending(j: Job, floor: float) -> bool:
             and floor - config.PENDING_MARGIN <= j.score < floor)
 
 
-def update(conn, low: list[Job], floor: float) -> tuple[list[Job], list[Job]]:
-    """用這次的低分職缺重建佇列。回傳 (放進佇列的, 真正低分的)。"""
+def update(conn, low: list[Job], floor: float,
+           unscored: list[Job] = ()) -> tuple[list[Job], list[Job], list[Job]]:
+    """用這次的低分與沒評到分的職缺重建佇列。
+
+    回傳 (放進佇列的, 要標成已讀的, 等太久或佇列滿了、改請使用者自己確認的)。
+    第三組也包含在第二組裡（列出後就標成已讀，不會重複出現）。
+    """
     old, now = load(conn), time.time()
-    new, keep_low = {}, []
-    for j in sorted(low, key=lambda j: -(j.score or 0)):  # 分數高的排前面，補內文時先補
+    new, keep_low, expired = {}, [], []
+    # 沒評到分的先排（要重評），其次是接近門檻的、分數高的在前（補內文時先補）
+    cands = list(unscored) + sorted((j for j in low if is_pending(j, floor)), key=lambda j: -(j.score or 0))
+    for j in cands:
         ts = old.get(j.uid, {}).get("ts", now)
-        if is_pending(j, floor) and now - ts < config.PENDING_DAYS * 86400 and len(new) < config.PENDING_MAX:
+        if now - ts < config.PENDING_DAYS * 86400 and len(new) < config.PENDING_MAX:
             new[j.uid] = {"ts": ts, "job": _dump(j)}
         else:
+            expired.append(j)
             keep_low.append(j)
+    keep_low += [j for j in low if not is_pending(j, floor)]
     db.kv_set(conn, KEY, new)
-    return [_load(e["job"]) for e in new.values()], keep_low
+    return [_load(e["job"]) for e in new.values()], keep_low, expired
 
 
 def fill(conn, limit: int = config.PENDING_FILL_PER_ATS) -> tuple[int, str]:
