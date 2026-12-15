@@ -237,6 +237,16 @@ bash deploy/install.sh alice     # 服務名稱為 job-alert-bot-alice
 - **官方職缺頁支援 Lever、Greenhouse、Ashby、Workable、Oracle HCM。** Workday 會擋程式讀取（許多銀行都用），SuccessFactors 等其他系統也未支援，這些公司請改用 LinkedIn Job Alert。
 - **Oracle HCM 的大公司請先篩地點。** 全球職缺上千筆的公司，請先在它的職缺頁選好國家（例如 Taiwan），再把網址貼給 `/watch add`。網址裡的 `location=` 會一起保存，只抓該地點的職缺。
 
+## 版本
+
+`main` 只有一條線，持續更新的就是通用版。個人化內容放在 `data/` 和資料庫的設定裡，不放在程式碼中，所以不需要為每個使用者分 branch。tag 只是某個時間點的快照，要回到舊版時用 `git checkout <tag>`。
+
+| tag | 內容 |
+|---|---|
+| `personal-v1` | 通用化之前的最後版本。兩條線的標題、評分說明和預設值都寫死成原使用者的設定。 |
+| `generic-v1` | 通用化：附 profile 範本與範例、新增 `/label` 自訂兩條線的標題、預設值改為中性、可用不同名稱在同一台機器部署多個實例。 |
+| `generic-v2` | LinkedIn 遇到 429 時等待後重試，不再一次就放棄。等補內文的職缺不會再被年齡篩選或過期悄悄丟掉；沒評到分的職缺也會排進待補。超過 7 天仍沒內文，或待補佇列已滿（80 筆）時，改列在摘要的「👀 只有標題、可能相關」區塊。 |
+
 ## 開發
 
 ```bash
