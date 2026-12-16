@@ -543,6 +543,23 @@ class PendingTest(unittest.TestCase):
             _w, _low, expired = pending.update(conn, [], 7.0, carry=[a])
         self.assertEqual([j.uid for j in expired], ["linkedin:7"])  # 到期照樣列出
 
+    def test_history_keeps_description_and_low_jobs(self):
+        conn = db.connect()
+        db.add_history(conn, [job(source_id="h1", title="PM", company="Acme", description="完整內文")])
+        db.add_low(conn, [job(source_id="l1", title="Analyst", company="Beta")])
+        self.assertEqual(conn.execute("SELECT description FROM history WHERE uid='104:h1'").fetchone(), ("完整內文",))
+        self.assertEqual(conn.execute("SELECT title, company FROM low_jobs WHERE uid='104:l1'").fetchall(), [("Analyst", "Beta")])
+
+    def test_old_history_table_migrated(self):
+        conn = db.connect()
+        conn.execute("DROP TABLE history")
+        conn.execute("CREATE TABLE history (uid TEXT PRIMARY KEY, ts INTEGER NOT NULL, line TEXT, source TEXT, "
+                     "title TEXT, company TEXT, location TEXT, url TEXT, score REAL, reason TEXT)")
+        conn.commit()
+        conn = db.connect()
+        db.add_history(conn, [job(source_id="h2", description="d")])
+        self.assertEqual(conn.execute("SELECT description FROM history WHERE uid='104:h2'").fetchone(), ("d",))
+
 class ScoringTest(unittest.TestCase):
     def test_disabled_without_key(self):
         self.assertFalse(scoring.enabled())

@@ -165,6 +165,8 @@ def run_daily(args, settings, conn, today) -> int:
     shown = sorted(kept, key=lambda j: -(j.score or 5))[: settings.get("max_items", 40)]
     db.mark_seen(conn, _keys(shown) + _keys(low))
     db.add_history(conn, shown + expired)
+    gone = {j.uid for j in expired}
+    db.add_low(conn, [j for j in low if j.uid not in gone])
     db.prune_seen(conn)
     db.kv_set(conn, "last_run", {"date": today.isoformat(), "ts": time.time(), "count": len(kept)})
     return 0
@@ -189,6 +191,7 @@ def run_ats(args, settings, conn, today) -> int:
         telegram.send(m)
     db.mark_seen(conn, _keys(kept) + _keys(low))
     db.add_history(conn, kept)
+    db.add_low(conn, low)
     ats.mark_notified(conn, [j.uid for j in kept])
     db.kv_set(conn, "last_ats_run", time.time())
     n, err = pending.fill(conn)  # 與 LinkedIn 搜尋錯開時段，順便補待評職缺的內文

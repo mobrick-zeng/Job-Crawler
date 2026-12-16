@@ -27,14 +27,24 @@ CREATE TABLE IF NOT EXISTS history (
     title TEXT, company TEXT, location TEXT, url TEXT, score REAL, reason TEXT
 );
 CREATE INDEX IF NOT EXISTS history_ts ON history(ts);
+CREATE TABLE IF NOT EXISTS low_jobs (
+    uid TEXT PRIMARY KEY, ts INTEGER NOT NULL, line TEXT, source TEXT,
+    title TEXT, company TEXT, location TEXT, url TEXT, score REAL, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS low_jobs_ts ON low_jobs(ts);
 """
 HISTORY_DAYS = 365
+HISTORY_DESC_MAX = 20000  # 推送紀錄裡每筆內文最多存幾字
 
 
 def connect() -> sqlite3.Connection:
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(config.DB_PATH, timeout=30)
     conn.executescript(SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(history)")}
+    if "description" not in cols:  # 舊資料庫：推送紀錄補上內文欄位
+        conn.execute("ALTER TABLE history ADD COLUMN description TEXT")
+        conn.commit()
     return conn
 
 
@@ -100,6 +110,7 @@ def prune_seen(conn: sqlite3.Connection, days: int = 120) -> None:
     conn.execute("DELETE FROM seen WHERE ts < ?", (cutoff,))
     conn.execute("DELETE FROM scores WHERE ts < ?", (cutoff,))
     conn.execute("DELETE FROM history WHERE ts < ?", (int(time.time()) - HISTORY_DAYS * 86400,))
+    conn.execute("DELETE FROM low_jobs WHERE ts < ?", (int(time.time()) - HISTORY_DAYS * 86400,))
     conn.commit()
 
 
@@ -153,7 +164,19 @@ def clear_scores(conn) -> int:
 def add_history(conn, jobs) -> None:
     now = int(time.time())
     conn.executemany(
-        "INSERT OR REPLACE INTO history(uid, ts, line, source, title, company, location, url, score, reason) "
+        "INSERT OR REPLACE INTO history(uid, ts, line, source, title, company, location, url, score, reason, "
+        "description) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        [(j.uid, now, j.line, j.source, j.title, j.company, j.location, j.url, j.score, j.reason,
+          (j.description or "")[:HISTORY_DESC_MAX] or None) for j in jobs],
+    )
+    conn.commit()
+
+
+def add_low(conn, jobs) -> None:
+    """低於門檻、沒推送的職缺：留下職稱、公司等摘要（不含內文），方便事後查為什麼沒推。"""
+    now = int(time.time())
+    conn.executemany(
+        "INSERT OR REPLACE INTO low_jobs(uid, ts, line, source, title, company, location, url, score, reason) "
         "VALUES(?,?,?,?,?,?,?,?,?,?)",
         [(j.uid, now, j.line, j.source, j.title, j.company, j.location, j.url, j.score, j.reason) for j in jobs],
     )
