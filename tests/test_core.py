@@ -518,6 +518,31 @@ class PendingTest(unittest.TestCase):
         self.assertEqual([j.uid for j in kept], ["linkedin:1"])  # 評分未啟用時通過條件即保留
 
 
+    def test_queued_jobs_skip_merge_key_gate(self):
+        from jobbot import run
+        conn = db.connect()
+        q = job(source="linkedin", source_id="1", title="Senior PM", company="Addepar")
+        other = job(source="linkedin", source_id="2", title="Senior PM", company="Addepar")
+        db.mark_seen(conn, [process.merge_key(q)])  # 同公司同職稱的另一筆已被標已讀
+        with mock.patch.object(salary, "get_rates", lambda c: {}):
+            kept, *_ = run.pipeline([q], settings(), conn, date(2026, 12, 15), False, frozenset({"linkedin:1"}))
+            kept2, *_ = run.pipeline([other], settings(), conn, date(2026, 12, 15), False)
+        self.assertEqual([j.uid for j in kept], ["linkedin:1"])  # 佇列裡的照常處理
+        self.assertEqual(kept2, [])  # 新抓到的仍照常去重
+
+    def test_carry_keeps_queue_entry_and_age(self):
+        from jobbot import pending
+        conn = db.connect()
+        a = job(source="linkedin", source_id="7", title="PM")
+        pending.update(conn, [], 7.0, unscored=[a])
+        ts = pending.load(conn)["linkedin:7"]["ts"]
+        waiting, _low, expired = pending.update(conn, [], 7.0, carry=[a])  # 這次沒有任何結果
+        self.assertEqual(([j.uid for j in waiting], expired), (["linkedin:7"], []))
+        self.assertEqual(pending.load(conn)["linkedin:7"]["ts"], ts)  # 加入時間不重設
+        with mock.patch.object(config, "PENDING_DAYS", 0):
+            _w, _low, expired = pending.update(conn, [], 7.0, carry=[a])
+        self.assertEqual([j.uid for j in expired], ["linkedin:7"])  # 到期照樣列出
+
 class ScoringTest(unittest.TestCase):
     def test_disabled_without_key(self):
         self.assertFalse(scoring.enabled())

@@ -48,9 +48,11 @@ def is_pending(j: Job, floor: float) -> bool:
             and floor - config.PENDING_MARGIN <= j.score < floor)
 
 
-def update(conn, low: list[Job], floor: float,
-           unscored: list[Job] = ()) -> tuple[list[Job], list[Job], list[Job]]:
+def update(conn, low: list[Job], floor: float, unscored: list[Job] = (),
+           carry: list[Job] = ()) -> tuple[list[Job], list[Job], list[Job]]:
     """用這次的低分與沒評到分的職缺重建佇列。
+
+    carry：原本就在佇列、這次卻沒有任何結果的職缺，原樣保留（加入時間不變），到期一樣列出。
 
     回傳 (放進佇列的, 要標成已讀的, 等太久或佇列滿了、改請使用者自己確認的)。
     第三組也包含在第二組裡（列出後就標成已讀，不會重複出現）。
@@ -58,7 +60,7 @@ def update(conn, low: list[Job], floor: float,
     old, now = load(conn), time.time()
     new, keep_low, expired = {}, [], []
     # 沒評到分的先排（要重評），其次是接近門檻的、分數高的在前（補內文時先補）
-    cands = list(unscored) + sorted((j for j in low if is_pending(j, floor)), key=lambda j: -(j.score or 0))
+    cands = list(unscored) + list(carry) + sorted((j for j in low if is_pending(j, floor)), key=lambda j: -(j.score or 0))
     for j in cands:
         ts = old.get(j.uid, {}).get("ts", now)
         if now - ts < config.PENDING_DAYS * 86400 and len(new) < config.PENDING_MAX:

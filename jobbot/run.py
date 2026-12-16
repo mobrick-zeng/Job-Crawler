@@ -73,15 +73,19 @@ def pipeline(raw: list[Job], settings: dict, conn, today: date, dry: bool, queue
     budget -= len(first[:budget])
 
     no_age = {**settings, "max_age_days": 0}
-    passed = []
+    passed, rejected = [], set()
     for j in raw:
         if not j.title:
             continue
         salary.normalize(j, rates)
         process.classify(j)
         keep, _why = process.passes(j, no_age if j.uid in queued else settings, today)
-        if keep and (dry or not db.is_seen(conn, [process.merge_key(j)])):
+        if not keep:
+            rejected.add(j.uid)
+        # 佇列裡的職缺不做 merge_key 去重：同公司同職稱的另一筆被標已讀，不代表這筆已經有結果
+        elif j.uid in queued or dry or not db.is_seen(conn, [process.merge_key(j)]):
             passed.append(j)
+    stats["rejected"] = rejected
     stats["passed"] = len(passed)
 
     # 先跨平台合併：同一職缺只評一次，LinkedIn 沒內文時可借用 Indeed 等來源的內文
@@ -142,7 +146,12 @@ def run_daily(args, settings, conn, today) -> int:
     kept, low, unscored, stats = pipeline(raw, settings, conn, today, args.dry_run, queued)
     expired = []
     if use_pending and not args.dry_run:
-        waiting, low, expired = pending.update(conn, low, settings["score_min"], unscored)
+        # 保險：佇列裡的職缺這次若沒有任何結果（沒推送、沒判低分、沒進待補、也不是被條件濾掉），原樣留在佇列
+        done = {k for j in kept + low + unscored for k in (j.uid, *j.dup_keys)} | stats["rejected"]
+        carry = [j for j in waiting_jobs if j.uid not in done and not db.is_seen(conn, [j.uid])]
+        for j in carry:  # 佇列裡存的職缺不含分數，從評分快取補回（到期列出時才有分數可看）
+            j.score, j.reason, j.basis = db.get_score(conn, j.uid) or (j.score, j.reason, j.basis)
+        waiting, low, expired = pending.update(conn, low, settings["score_min"], unscored, carry)
         stats["pending"] = len(waiting)
     else:
         stats["pending"] = sum(pending.is_pending(j, settings["score_min"]) for j in low) + len(unscored)
