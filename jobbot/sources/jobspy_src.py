@@ -117,8 +117,10 @@ def _collect(site: str, settings: dict):
 
     jobs: dict[str, Job] = {}
     errors: list[str] = []
-    consec, waited = 0, 0.0
-    for i, (kw, region, remote, line) in enumerate(queries(settings)):
+    blocked: dict[str, int] = {}  # 重試後仍 429 的查詢數，依地區
+    consec, waited, done = 0, 0.0, 0
+    qs = list(queries(settings))
+    for i, (kw, region, remote, line) in enumerate(qs):
         if i:
             time.sleep(random.uniform(3, 7))
         kwargs = dict(site_name=[site], search_term=kw, results_wanted=RESULTS_PER_QUERY, verbose=0)
@@ -138,14 +140,15 @@ def _collect(site: str, settings: dict):
             time.sleep(config.LINKEDIN_RETRY_WAIT)
             df, errs = _search(scrape_jobs, kwargs)
             dfs.append(df)
+        done += 1
         if site == "linkedin" and _is_429(errs):
             consec += 1
+            where = f"{region}（遠端）" if remote else region
+            blocked[where] = blocked.get(where, 0) + 1
+            errs = [e for e in errs if "429" not in e]  # 429 另外彙整成一行
         elif not errs:
             consec = 0
         errors += [f"{region}「{kw}」: {e}" for e in errs]
-        if site == "linkedin" and consec >= config.LINKEDIN_MAX_CONSEC_429:
-            errors.append(f"連續 {consec} 個查詢重試後仍被擋，其餘查詢這次略過")
-            break
         for d in dfs:
             if d is None:
                 continue
@@ -153,6 +156,15 @@ def _collect(site: str, settings: dict):
                 j = _row_to_job(row, site, kw, line, remote)
                 if j:
                     jobs.setdefault(j.uid, j)
+        if site == "linkedin" and consec >= config.LINKEDIN_MAX_CONSEC_429:
+            break
+    if blocked:
+        n = sum(blocked.values())
+        where = "、".join(f"{k}×{v}" if v > 1 else k for k, v in blocked.items())
+        msg = f"搜尋被限流（429）：{n}/{done} 個查詢重試後仍被擋（{where}）"
+        if done < len(qs):
+            msg += f"；連續 {consec} 個被擋，其餘 {len(qs) - done} 個查詢這次略過"
+        errors.insert(0, msg + "。搜尋涵蓋近 3 天，漏掉的職缺通常下次會補到")
     return list(jobs.values()), errors
 
 

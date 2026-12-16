@@ -270,6 +270,28 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(sorted(j.source_id for j in jobs), ["4000000001", "4000000002"])  # 兩次結果都保留
         self.assertEqual(errs, [])  # 重試成功就不報錯
 
+    def test_linkedin_search_429_summary(self):
+        from jobbot.sources import jobspy_src
+
+        class DF:
+            attrs = {"errors": {"x": "response status code 429 (blocked: use a proxy)"}}
+
+            def to_dict(self, _):
+                return []
+        fake = SimpleNamespace(scrape_jobs=lambda **k: DF())
+        qs = [("a", "Hong Kong", False, "main"), ("b", "Hong Kong", False, "main"),
+              ("c", "Australia", False, "main"), ("d", "Taiwan", True, "main"), ("e", "Taiwan", False, "backup")]
+        with mock.patch.dict("sys.modules", {"jobspy": fake}), \
+                mock.patch.object(jobspy_src.time, "sleep"), \
+                mock.patch.object(jobspy_src, "queries", lambda _s: iter(qs)):
+            jobs, errs = jobspy_src.collect_linkedin(settings())
+        self.assertEqual(jobs, [])
+        self.assertEqual(len(errs), 1)  # 彙整成一行，不會被截斷
+        self.assertIn("3/3 個查詢", errs[0])
+        self.assertIn("Hong Kong×2、Australia", errs[0])
+        self.assertIn("其餘 2 個查詢這次略過", errs[0])
+        self.assertNotIn("proxy", errs[0])
+
     def test_watch_url_parsing(self):
         p = ats.parse_watch_arg
         self.assertEqual(p("https://jobs.lever.co/certik/90a1766e"), ("lever", "certik"))
