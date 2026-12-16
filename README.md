@@ -140,16 +140,16 @@ cd ~/job-alert-bot
 
 | 指令 | 說明 |
 |---|---|
-| `/kw main add …`、`/kw backup add …`、`/kw list` | 主線／備案線關鍵字。LinkedIn 支援 `AND`、`OR`、引號 |
-| `/region add Malaysia`、`/region del Japan` | 主線地區 |
+| `/kw main add …`、`/kw main del …`、`/kw backup add …`、`/kw list` | 主線／備案線關鍵字。LinkedIn 支援 `AND`、`OR`、引號 |
+| `/region add Malaysia`、`/region del Japan`、`/region list` | 主線地區 |
 | `/salary main 400萬`、`/salary backup 150萬`、`/salary unknown off` | 年薪門檻（台幣）；沒寫薪資的職缺預設照列 |
-| `/level add manager` | 備案線職稱必須包含的職級字 |
-| `/exclude add 範例銀行, 外包` | 標題或公司含這些字就排除 |
-| `/conflict add 廠商A` | 公司名稱含這些字時標註 ⚠️，不排除 |
+| `/level add manager`、`/level del vp` | 備案線職稱必須包含的職級字 |
+| `/exclude add 範例銀行, 外包`、`/exclude del 外包` | 標題或公司含這些字就排除 |
+| `/conflict add 廠商A`、`/conflict del 廠商A` | 公司名稱含這些字時標註 ⚠️，不排除 |
 | `/score 7` | 只推送幾分以上的職缺 |
 | `/label main 🎯 主線・海外支付`、`/label backup 🏠 台灣` | 推送訊息裡兩條線的標題 |
 | `/watch list`、`/watch add https://jobs.lever.co/公司 [名稱]`、`/watch del 名稱` | 管理監看的官方職缺頁 |
-| `/watch filter add tokeniz`、`/watch hours 3` | 官方職缺頁的標題過濾字、檢查間隔 |
+| `/watch filter add tokeniz`、`/watch filter del tokeniz`、`/watch hours 3` | 官方職缺頁的標題過濾字、檢查間隔 |
 | `/add_interested Acme`、`/add_interested 企業 範例銀行`、`/add_interested 方向 tokenized deposits` | 新增關注企業或方向。不指定時 bot 會出按鈕讓你選；企業會自動找 Lever／Greenhouse／Ashby／Workable 職缺頁，找到就出「加入監看」按鈕 |
 | `/interested`、`/interested del Acme` | 查看、刪除關注清單。符合的職缺標 💡，評分時酌量加分（最多 +1.5，硬條件不符仍是低分） |
 | `/check` | 立即檢查官方職缺頁 |
@@ -159,6 +159,9 @@ cd ~/job-alert-bot
 | `/sources` | 用按鈕開關各來源 |
 | `/time 09:00`、`/max 40` | 日報時間、每次最多列幾筆 |
 | `/settings`、`/now`、`/now force` | 目前設定、立即產生日報 |
+| `/help`、`/help_all` | 精簡版說明（約 30 行，一個畫面多一點）、完整指令說明 |
+
+清單型設定（`/kw`、`/region`、`/level`、`/exclude`、`/conflict`、`/watch filter`）都支援 `add`、`del`、`list`、`clear`；多個項目用逗號分隔，刪除不分大小寫。
 
 ## 處理流程
 

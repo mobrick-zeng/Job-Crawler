@@ -20,47 +20,115 @@ from .telegram import esc
 
 log = logging.getLogger("jobbot.bot")
 
-HELP = """<b>職缺通知 bot</b>
-<b>關鍵字</b>（多個用逗號分隔；LinkedIn 支援 AND / OR / 引號）
-/kw main add "digital assets" AND custody
-/kw backup add 資深產品經理, Senior Product Manager
-/kw main del …　/kw list
-<b>地區</b>（主線）/region add Malaysia　/region del Japan
-<b>薪資</b>（年薪台幣，沒寫薪資的照列）
-/salary main 400萬　/salary backup 150萬　/salary unknown off
-<b>備案線職級字</b> /level add manager　/level del vp
-<b>排除字</b>（標題或公司）/exclude add 範例銀行, 外包
-<b>衝突標註</b> /conflict add 廠商A, 廠商B
-<b>評分門檻</b> /score 7
-<b>兩條線的標題</b> /label main 🎯 主線・海外　/label backup 🏠 台灣
-<b>官方職缺頁</b>
-/watch list　/watch add https://jobs.lever.co/certik
-/watch del certik　/watch filter add tokeniz　/watch hours 3
-/check — 立即檢查官方職缺頁
-（支援 Lever、Greenhouse、Ashby、Workable、Oracle HCM 職缺頁網址，後面可加顯示名稱）
-<b>關注企業／方向</b>（標 💡，評分時酌量加分）
-/add_interested Acme — 選擇是企業還是方向；企業會自動找官網職缺頁
-/add_interested 企業 範例銀行, Acme　/add_interested 方向 tokenized deposits
-/interested — 查看　/interested del Acme
-<b>已投遞</b> /applied 職缺網址 [備註]　/applied list　/applied del 網址
-<b>推送紀錄</b>（保留一年）
-/history — 最近 20 筆　/history custody — 搜尋職稱／公司／地點
-<b>評分規則</b>
-/profile — 查看目前內容
-直接傳 .md 或 .txt 檔給 bot — 更新評分規則
-/profile set（換行後貼上內容）— 用文字更新
-/profile undo — 還原上一版
-<b>其他</b>
-/sources — 開關來源　/time 09:00　/max 40
-/settings — 目前設定　/now — 立即產生日報（/now force 連 LinkedIn 也強制）"""
+HELP = """<b>📖 指令說明</b>
+藍色點一下執行；灰底點一下複製後修改。
+清單型設定（kw、region、level、exclude、conflict、watch filter）都用 add／del／list／clear，多項用逗號。
+
+<b>🔍 搜尋條件</b>
+/kw 關鍵字　<code>/kw main add custody</code>
+/region 主線地區　<code>/region add Malaysia</code>
+/level 備案線職級字
+<code>/salary main 400萬</code> — 年薪門檻（台幣）
+<code>/score 7</code> — 只推幾分以上
+
+<b>🚫 過濾與標註</b>
+/exclude 排除字　<code>/exclude del 外包</code>
+/conflict 衝突標註（標 ⚠️，不排除）
+
+<b>🏢 官方職缺頁</b>
+/watch 監看清單　<code>/watch add 網址 名稱</code>
+<code>/watch filter add tokeniz</code>
+/check 立即檢查
+
+<b>💡 關注</b>　<code>/add_interested Acme</code>　/interested
+<b>📋 紀錄</b>　<code>/applied 網址 備註</code>　<code>/history custody</code>
+<b>📝 評分規則</b>　/profile 查看；傳 .md 檔更新
+<code>/profile undo</code> 還原
+
+<b>⚙️ 其他</b>
+/settings　/sources　/now
+<code>/time 09:00</code>　<code>/max 40</code>　<code>/label main 標題</code>
+不加參數送出指令會回覆用法；完整說明：/help_all"""
+
+HELP_FULL = """<b>📖 完整指令說明</b>
+藍色指令點一下直接執行；灰底範例點一下可複製，改完再送出。
+清單型設定都能用 add／del／list／clear，多個項目用逗號分隔，刪除不分大小寫。
+
+<b>🔍 搜尋條件</b>
+/kw — 關鍵字（main 主線／backup 備案線）
+<code>/kw main add "digital assets" AND custody</code>
+<code>/kw backup del 資深產品經理</code>
+LinkedIn 支援 AND／OR／引號
+/region — 主線地區
+<code>/region add Malaysia</code>
+<code>/region del Japan</code>
+/level — 備案線職級字
+<code>/level add manager</code>
+<code>/level del vp</code>
+/salary — 年薪門檻（台幣；0 = 不限）
+<code>/salary main 400萬</code>
+<code>/salary backup 150萬</code>
+<code>/salary unknown off</code> — 不列沒寫薪資的（on 恢復）
+<code>/score 7</code> — 只推幾分以上（0–10）
+
+<b>🚫 過濾與標註</b>
+/exclude — 排除字（標題或公司）
+<code>/exclude add 外包</code>
+<code>/exclude del 外包</code>
+/conflict — 衝突標註（標 ⚠️，不排除）
+<code>/conflict add 廠商A</code>
+<code>/conflict del 廠商A</code>
+
+<b>🏢 官方職缺頁</b>
+/watch — 監看清單
+<code>/watch add 職缺頁網址 名稱</code>
+<code>/watch del 名稱</code>
+<code>/watch filter add tokeniz</code> — 標題過濾字
+<code>/watch filter del tokeniz</code>
+<code>/watch hours 3</code> — 檢查間隔（小時）
+/check — 立即檢查
+支援 Lever、Greenhouse、Ashby、Workable、Oracle HCM。Oracle HCM 請先在職缺頁選好地點再貼網址
+
+<b>💡 關注企業／方向</b>（標 💡、評分酌量加分）
+<code>/add_interested Acme</code> — 會問是企業還是方向；企業會自動找官網職缺頁
+<code>/add_interested 企業 範例銀行, Acme</code>
+<code>/add_interested 方向 tokenized deposits</code>
+/interested — 查看
+<code>/interested del Acme</code>
+<code>/interested clear</code>
+
+<b>📋 紀錄</b>
+<code>/applied 職缺網址 備註</code> — 記錄已投遞
+/applied — 列出
+<code>/applied del 職缺網址</code>
+/history — 最近 20 筆推送（保留一年）
+<code>/history custody</code> — 搜尋職稱／公司／地點
+
+<b>📝 評分規則</b>
+/profile — 查看
+直接傳 .md 或 .txt 檔 — 更新
+<code>/profile set</code> — 換行後貼上內容更新
+<code>/profile undo</code> — 還原上一版
+
+<b>⚙️ 其他</b>
+/settings — 目前設定
+/sources — 開關來源
+<code>/time 09:00</code> — 日報時間
+<code>/max 40</code> — 每次最多幾筆（1–200）
+<code>/label main 🎯 主線・海外</code>
+<code>/label backup 🏠 台灣</code> — 兩條線的標題
+/now — 立即產生日報
+<code>/now force</code> — 連 LinkedIn 也強制抓（忽略 20 小時間隔）
+/help — 精簡版說明"""
+
 
 COMMANDS = [
-    ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區"),
-    ("salary", "年薪門檻"), ("level", "備案線職級字"), ("exclude", "排除字"), ("conflict", "衝突標註"),
+    ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區 add/del/list"),
+    ("salary", "年薪門檻"), ("level", "備案線職級字 add/del/list"), ("exclude", "排除字 add/del/list"), ("conflict", "衝突標註 add/del/list"),
     ("score", "評分門檻"), ("label", "兩條線的標題"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
     ("add_interested", "新增關注企業／方向"), ("interested", "關注清單：查看／刪除"),
     ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("sources", "開關來源"), ("time", "每日推送時間"),
-    ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"),
+    ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"), ("help_all", "完整指令說明"),
 ]
 
 # 清單型設定：指令 → (設定路徑, 顯示名稱)
@@ -437,6 +505,8 @@ class Bot:
         arg = arg.strip()
         reply = lambda t, **k: telegram.send(t, chat_id, **k)  # noqa: E731
 
+        if cmd in ("help_all", "helpall") or (cmd == "help" and arg.lower() in ("all", "full")):
+            return reply(HELP_FULL)
         if cmd in ("start", "help"):
             return reply(HELP)
         if cmd == "settings":
