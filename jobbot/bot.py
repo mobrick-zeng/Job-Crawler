@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -14,7 +15,8 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, pending, process, scoring, stats, summary, telegram
+from . import config, db, notify, pending, process, scoring, slack, stats, summary, telegram
+from .chat import TgChat, TgClick
 from .sources import LABELS, SOURCES
 from .models import Job
 from .sources import linkedin_detail
@@ -148,6 +150,8 @@ LinkedIn 支援 AND／OR／引號
 /help — 精簡版說明"""
 
 
+SLACK_NOTE = "<i>Slack：指令不用加斜線，直接私訊例如 kw main add custody；按鈕操作與 Telegram 相同。</i>\n\n"
+
 COMMANDS = [
     ("settings", "目前設定"), ("kw", "關鍵字 main/backup add/del/list"), ("region", "主線地區 add/del/list"),
     ("salary", "年薪門檻"), ("level", "備案線職級字 add/del/list"), ("exclude", "排除字 add/del/list"), ("conflict", "衝突標註 add/del/list"),
@@ -234,6 +238,8 @@ class Bot:
         self.proc: subprocess.Popen | None = None
         self.tz = ZoneInfo(config.TZ_NAME)
         self.rescoring: set[str] = set()
+        self.inbox: queue.Queue = queue.Queue()  # Telegram 與 Slack 的事件都放這裡，由主執行緒依序處理
+        self.slack_client = None
 
     @property
     def s(self) -> dict:
@@ -395,40 +401,40 @@ class Bot:
         self.save(s)
         return added
 
-    def suggest_watch(self, chat_id, company: str):
+    def suggest_watch(self, chat, company: str):
         """替關注企業找官網職缺頁，找到就給「加入監看」按鈕。"""
         if any(company.lower() in ((w.get("name") or "").lower(), w["slug"].lower()) for w in self.s["watch"]):
             return
         found = find_board(company)
         if not found:
-            return telegram.send(
+            return chat.send(
                 f"找不到 {esc(company)} 的公開職缺頁（Lever／Greenhouse／Ashby／Workable）。\n"
                 "• 有職缺頁網址的話：/watch add 網址 名稱\n"
-                "• 或在 LinkedIn 對這家公司設定 Job Alert，日報會一起收進來", chat_id)
+                "• 或在 LinkedIn 對這家公司設定 Job Alert，日報會一起收進來")
         ats, slug, n = found
         pend = db.kv_get(self.conn, "watch_suggest", {}) or {}
         key = str(int(time.time() * 1000) % 10**9)
         pend = dict(list(pend.items())[-20:])
         pend[key] = {"ats": ats, "slug": slug, "name": company}
         db.kv_set(self.conn, "watch_suggest", pend)
-        telegram.send(f"找到 {esc(company)} 的 {ATS_LABELS.get(ats, ats)} 職缺頁（{n} 個職缺），要加入官網監看嗎？", chat_id,
+        chat.send(f"找到 {esc(company)} 的 {ATS_LABELS.get(ats, ats)} 職缺頁（{n} 個職缺），要加入官網監看嗎？",
                       reply_markup={"inline_keyboard": [[{"text": "➕ 加入監看", "callback_data": f"iw:{key}"}]]})
 
-    def cmd_add_interested(self, chat_id, arg: str):
+    def cmd_add_interested(self, chat, arg: str):
         m = re.match(r"(企業|公司|company|方向|topic)\s+(.+)", arg, re.I | re.S)
         if m:
             kind = "c" if m.group(1).lower() in ("企業", "公司", "company") else "t"
             items = split_list(m.group(2))
             added = self.add_interests(kind, items)
-            telegram.send(f"已加入：{esc('、'.join(added) or '（都已在清單中）')}\n\n" + self.interests_text(), chat_id)
+            chat.send(f"已加入：{esc('、'.join(added) or '（都已在清單中）')}\n\n" + self.interests_text())
             if kind == "c":
                 for c in added:
-                    self.suggest_watch(chat_id, c)
+                    self.suggest_watch(chat, c)
             return None
         items = split_list(arg)
         if not items:
-            return telegram.send("用法：/add_interested Acme（會問你是企業還是方向）\n"
-                                 "或 /add_interested 企業 範例銀行, Acme　/add_interested 方向 tokenized deposits", chat_id)
+            return chat.send("用法：/add_interested Acme（會問你是企業還是方向）\n"
+                                 "或 /add_interested 企業 範例銀行, Acme　/add_interested 方向 tokenized deposits")
         pend = db.kv_get(self.conn, "interest_pending", {}) or {}
         key = str(int(time.time() * 1000) % 10**9)
         pend = dict(list(pend.items())[-20:])
@@ -436,7 +442,7 @@ class Bot:
         db.kv_set(self.conn, "interest_pending", pend)
         kb = {"inline_keyboard": [[{"text": "🏢 企業", "callback_data": f"int:c:{key}"},
                                    {"text": "🧭 方向", "callback_data": f"int:t:{key}"}]]}
-        return telegram.send(f"「{esc('、'.join(items))}」是企業還是方向？", chat_id, reply_markup=kb)
+        return chat.send(f"「{esc('、'.join(items))}」是企業還是方向？", reply_markup=kb)
 
     def cmd_interested(self, arg: str) -> str:
         sub, _, rest = arg.partition(" ")
@@ -588,21 +594,19 @@ class Bot:
             kb.append(nav)
         return head + "\n\n" + "\n".join(lines), {"inline_keyboard": kb}
 
-    def applied_action(self, cq: dict, val: str):
-        msg = cq.get("message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
+    def applied_action(self, click, val: str):
         act, arg, aid, kind, page = (val.split(":") + [""] * 5)[:5]
         kind = kind if kind in ("a", "A") else "a"
         page = int(page) if page.isdigit() else 0
         row = db.applied_by_aid(self.conn, aid)
-        toast, open_aid, confirm = "", None, False
+        toast, open_aid, confirm, info = "", None, False, False
         if not row:
             toast = "找不到這筆投遞紀錄（可能已刪除）"
         else:
             _aid, url, note, _ts, st, _upd, memo = row
             label = note or url
             if act == "o":
-                open_aid = aid
+                open_aid, info = aid, True
                 toast = label + (f"\n📝 {memo}" if memo else "")
             elif act == "s" and arg in PROGRESS:
                 new = PROGRESS[arg][0]
@@ -612,30 +616,27 @@ class Bot:
                     toast += "，已移到 /applied all"
             elif act == "m":
                 open_aid = aid
-                sent = telegram.send(f"請<b>回覆這則訊息</b>輸入「{esc(label[:60])}」的備註（會自動加上日期）", chat_id,
-                                     reply_markup={"force_reply": True, "input_field_placeholder": "例如：一面約 12/27"})
-                wait = db.kv_get(self.conn, "memo_wait", {}) or {}
-                wait = dict(list(wait.items())[-20:])
-                wait[str((sent or {}).get("message_id"))] = url
-                db.kv_set(self.conn, "memo_wait", wait)
-                toast = "請在下方回覆備註"
+                ask = (f"請<b>回覆這則訊息</b>輸入「{esc(label[:60])}」的備註（會自動加上日期）" if click.platform == "tg"
+                       else f"「{esc(label[:60])}」的備註（會自動加上日期）")
+                wait_id = click.prompt(ask, "例如：一面約 12/27", url)
+                if wait_id:  # Telegram：記住要等哪一則訊息的回覆
+                    wait = db.kv_get(self.conn, "memo_wait", {}) or {}
+                    wait = dict(list(wait.items())[-20:])
+                    wait[wait_id] = url
+                    db.kv_set(self.conn, "memo_wait", wait)
+                    toast = "請在下方回覆備註"
             elif act == "d":
                 open_aid, confirm = aid, True
             elif act == "D":
                 db.del_applied(self.conn, url)
                 toast = "🗑 已刪除"
-        telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text=toast[:200])
+        click.answer(toast, info=info)
         text, kb = self.applied_view(kind, page, open_aid, confirm)
-        try:
-            telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"], text=text,
-                          parse_mode="HTML", disable_web_page_preview=True,
-                          reply_markup=kb or {"inline_keyboard": []})
-        except RuntimeError:
-            pass
+        click.edit(text, kb)
         return None
 
-    def handle_memo_reply(self, chat_id, msg: dict) -> bool:
-        """使用者回覆「輸入備註」那則訊息時，把內容存成投遞備註。"""
+    def handle_memo_reply(self, chat, msg: dict) -> bool:
+        """Telegram：使用者回覆「輸入備註」那則訊息時，把內容存成投遞備註。"""
         reply_to = msg.get("reply_to_message") or {}
         wait = db.kv_get(self.conn, "memo_wait", {}) or {}
         url = wait.pop(str(reply_to.get("message_id")), None)
@@ -643,34 +644,38 @@ class Bot:
         if not url or not text or text.startswith("/"):
             return False
         db.kv_set(self.conn, "memo_wait", wait)
-        if not db.applied_by_aid(self.conn, db.job_id(url)):
-            telegram.send("這筆投遞紀錄已不存在。", chat_id)
-            return True
-        db.set_progress(self.conn, url, memo_line=text[:300])
-        telegram.send(f"📝 已加入備註：{esc(text[:300])}\n/applied 查看投遞進度", chat_id)
+        self.save_memo(chat, url, text)
         return True
 
+    def save_memo(self, chat, url: str, text: str) -> None:
+        text = text.strip()
+        if not db.applied_by_aid(self.conn, db.job_id(url)):
+            chat.send("這筆投遞紀錄已不存在。")
+            return
+        db.set_progress(self.conn, url, memo_line=text[:300])
+        chat.send(f"📝 已加入備註：{esc(text[:300])}\n/applied 查看投遞進度")
+
     # ---------- 統計與匯出 ----------
-    def cmd_stats(self, chat_id, arg: str):
+    def cmd_stats(self, chat, arg: str):
         a = arg.strip().rstrip("天d")
         if a and not (a.isdigit() and 1 <= int(a) <= 365):
-            return telegram.send("用法：/stats（近 30 天）或 /stats 7、/stats 90（1–365 天）", chat_id)
-        return telegram.send(stats.stats_text(self.conn, int(a or 30), self.tz), chat_id)
+            return chat.send("用法：/stats（近 30 天）或 /stats 7、/stats 90（1–365 天）")
+        return chat.send(stats.stats_text(self.conn, int(a or 30), self.tz))
 
-    def cmd_export(self, chat_id, arg: str):
+    def cmd_export(self, chat, arg: str):
         a = arg.strip().lower()
         kinds = list(stats.EXPORTS) if a in ("", "all") else [a]
         if any(k not in stats.EXPORTS for k in kinds):
-            return telegram.send("用法：/export（全部）或 /export history｜low｜applied", chat_id)
+            return chat.send("用法：/export（全部）或 /export history｜low｜applied")
         for k in kinds:
             name, data, n = stats.export_csv(self.conn, k, self.tz)
             if not n:
-                telegram.send(f"{stats.EXPORTS[k][0]}：沒有資料，略過", chat_id)
+                chat.send(f"{stats.EXPORTS[k][0]}：沒有資料，略過")
                 continue
             try:
-                telegram.send_document(name, data, f"{stats.EXPORTS[k][0]}（{n} 筆）", chat_id)
+                chat.send_file(name, data, f"{stats.EXPORTS[k][0]}（{n} 筆）")
             except Exception as e:  # noqa: BLE001
-                telegram.send(f"{stats.EXPORTS[k][0]} 匯出失敗：{esc(e)}", chat_id)
+                chat.send(f"{stats.EXPORTS[k][0]} 匯出失敗：{esc(e)}")
         return None
 
     # ---------- 低分職缺救回 ----------
@@ -682,15 +687,15 @@ class Bot:
         j.score, j.reason = score, reason or ""
         return j
 
-    def push_low(self, conn, row, chat_id) -> None:
+    def push_low(self, conn, row, chat) -> None:
         """把低分職缺移進推送紀錄，發一張帶按鈕的職缺卡片。"""
         j = self._low_job(row)
         db.add_history(conn, [j])
         db.del_low(conn, j.uid)
-        telegram.send("📤 <b>手動推送</b>\n\n" + summary.job_block(j, 1), chat_id,
+        chat.send("📤 <b>手動推送</b>\n\n" + summary.job_block(j, 1),
                       reply_markup=summary.job_keyboard([(1, db.job_id(j.uid))]))
 
-    def rescore_low(self, uid: str, chat_id) -> None:
+    def rescore_low(self, uid: str, chat) -> None:
         """背景執行：補 LinkedIn 內文後重新評分（429 時可能要等幾分鐘）。"""
         conn = db.connect()
         try:
@@ -702,70 +707,59 @@ class Bot:
             j.score = None
             _ok, err = linkedin_detail.enrich([j], 1)
             if not j.description:
-                telegram.send(f"🔄 {esc(j.title)}：抓不到 LinkedIn 內文（{esc(err or '職缺可能已關閉')}），沒有重評。"
-                              "稍後再試，或直接點開連結確認。", chat_id)
+                chat.send(f"🔄 {esc(j.title)}：抓不到 LinkedIn 內文（{esc(err or '職缺可能已關閉')}），沒有重評。"
+                              "稍後再試，或直接點開連結確認。")
                 return
             conn.execute("DELETE FROM scores WHERE uid=?", (uid,))
             conn.commit()
             _n, err = scoring.score_jobs([j], conn)
             if j.score is None:
-                telegram.send(f"🔄 {esc(j.title)}：評分失敗（{esc(err)}）", chat_id)
+                chat.send(f"🔄 {esc(j.title)}：評分失敗（{esc(err)}）")
                 return
             db.update_low_score(conn, uid, j.score, j.reason)
             floor = db.load_settings(conn)["score_min"]
             verdict = "達到門檻" if j.score >= floor else "仍低於門檻"
             old_txt = f"{old:.1f}" if old is not None else "未評分"
             kb = {"inline_keyboard": [[{"text": "📤 推送", "callback_data": f"lo:p::{db.job_id(uid)}::"}]]}
-            telegram.send(f"🔄 <b>補內文重評</b>：{esc(j.title)}｜{esc(j.company)}\n"
-                          f"⭐ {old_txt} → {j.score:.1f}（{verdict} {floor:g}）\n💬 {esc(j.reason)}", chat_id, reply_markup=kb)
+            chat.send(f"🔄 <b>補內文重評</b>：{esc(j.title)}｜{esc(j.company)}\n"
+                          f"⭐ {old_txt} → {j.score:.1f}（{verdict} {floor:g}）\n💬 {esc(j.reason)}", reply_markup=kb)
         except Exception as e:  # noqa: BLE001
             log.exception("重評失敗")
-            telegram.send(f"🔄 重評失敗：{esc(e)}", chat_id)
+            chat.send(f"🔄 重評失敗：{esc(e)}")
         finally:
             self.rescoring.discard(uid)
             conn.close()
 
-    def low_action(self, cq: dict, val: str):
-        msg = cq.get("message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
+    def low_action(self, click, val: str):
         act, _n, lid, page, qkey = (val.split(":") + [""] * 5)[:5]
         row = db.low_by_lid(self.conn, lid)
-        toast, open_id = "", None
+        toast, open_id, info = "", None, False
         if not row:
             toast = "找不到這筆（可能已推送或超過一年已清除）"
         elif act == "o":
-            open_id = lid
+            open_id, info = lid, True
             toast = f"{row[4]} — {row[5]}"
         elif act == "p":
-            self.push_low(self.conn, row, chat_id)
+            self.push_low(self.conn, row, click.chat)
             toast = "📤 已推送，卡片在下方"
         elif act == "r":
             if row[0] in self.rescoring:
                 toast = "這筆正在重評中"
             else:
                 self.rescoring.add(row[0])
-                threading.Thread(target=self.rescore_low, args=(row[0], chat_id), daemon=True).start()
+                threading.Thread(target=self.rescore_low, args=(row[0], click.chat), daemon=True).start()
                 toast = "🔄 補內文重評中，完成後通知（LinkedIn 擋的話可能要幾分鐘）"
-        telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text=toast[:200])
+        click.answer(toast, info=info)
         if not page.isdigit():  # 重評結果訊息上的按鈕：推送後拿掉按鈕
             if act == "p" and row:
-                try:
-                    telegram.call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"],
-                                  reply_markup={"inline_keyboard": []})
-                except RuntimeError:
-                    pass
+                click.edit_kb(None)
             return None
         query = (db.kv_get(self.conn, "page_query", {}) or {}).get(qkey, "") if qkey else ""
         text, kb = self.page_view("l", query, int(page), qkey, open_id)
-        try:
-            telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"], text=text,
-                          parse_mode="HTML", disable_web_page_preview=True,
-                          reply_markup=kb or {"inline_keyboard": []})
-        except RuntimeError:
-            pass
+        click.edit(text, kb)
         return None
 
-    def cmd_page(self, chat_id, kind: str, query: str):
+    def cmd_page(self, chat, kind: str, query: str):
         qkey = ""
         if query:  # 查詢字串存起來，按鈕只帶短代號（按鈕資料上限 64 bytes）
             saved = db.kv_get(self.conn, "page_query", {}) or {}
@@ -774,33 +768,27 @@ class Bot:
             saved[qkey] = query
             db.kv_set(self.conn, "page_query", saved)
         text, kb = self.page_view(kind, query, 0, qkey)
-        return telegram.send(text, chat_id, **({"reply_markup": kb} if kb else {}))
+        return chat.send(text, reply_markup=kb)
 
-    def page_turn(self, cq: dict, val: str):
-        msg = cq.get("message") or {}
-        telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
+    def page_turn(self, click, val: str):
+        click.answer()
         kind, page, qkey = (val.split(":") + ["", "", ""])[:3]
         query = (db.kv_get(self.conn, "page_query", {}) or {}).get(qkey, "") if qkey else ""
         if kind not in ("h", "l", "q", "a", "A") or not page.isdigit() or (qkey and not query):
-            return telegram.send("這個按鈕已失效，請重新查詢", msg.get("chat", {}).get("id"))
+            return click.chat.send("這個按鈕已失效，請重新查詢")
         text, kb = self.page_view(kind, query, int(page), qkey)
-        try:
-            telegram.call("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"], text=text,
-                          parse_mode="HTML", disable_web_page_preview=True,
-                          reply_markup=kb or {"inline_keyboard": []})
-        except RuntimeError:
-            pass
+        click.edit(text, kb)
         return None
 
     # ---------- 評分規則 ----------
-    def show_profile(self, chat_id):
+    def show_profile(self, chat):
         if not config.PROFILE_PATH.exists():
-            return telegram.send("還沒有評分規則，評分功能未啟用。\n直接傳 .md 檔給我，或用 /profile set 換行後貼上內容。", chat_id)
+            return chat.send("還沒有評分規則，評分功能未啟用。\n直接傳 .md 檔給我，或用 /profile set 換行後貼上內容。")
         text = config.PROFILE_PATH.read_text(encoding="utf-8")
         blocks = [f"<b>目前的評分規則</b>（{len(text)} 字）"] + [
             f"<pre>{esc(p)}</pre>" for p in _chunks(text, 3500)]
         for m in telegram.split_blocks(blocks):
-            telegram.send(m, chat_id)
+            chat.send(m)
 
     def save_profile(self, content: str) -> str:
         content = content.strip()
@@ -818,54 +806,57 @@ class Bot:
                 f"還沒推送過的職缺會用新規則重新評分；已推送或已判定低分的不會再出現。\n"
                 f"想還原上一版：/profile undo{note}")
 
-    def cmd_profile(self, chat_id, arg: str):
+    def cmd_profile(self, chat, arg: str):
         if arg[:3].lower() == "set" and (len(arg) == 3 or arg[3].isspace()):
             sub, rest = "set", arg[3:]
         else:
             sub, _, rest = arg.partition(" ")
             sub = sub.strip().lower()
         if sub in ("", "show"):
-            return self.show_profile(chat_id)
+            return self.show_profile(chat)
         if sub == "set":
             if not rest.strip():
-                return telegram.send("用法：/profile set 換行後貼上完整內容（或直接傳 .md 檔）", chat_id)
-            return telegram.send(self.save_profile(rest), chat_id)
+                return chat.send("用法：/profile set 換行後貼上完整內容（或直接傳 .md 檔）")
+            return chat.send(self.save_profile(rest))
         if sub == "undo":
             bak = _profile_backup()
             if not bak.exists():
-                return telegram.send("沒有上一版可以還原。", chat_id)
+                return chat.send("沒有上一版可以還原。")
             current = config.PROFILE_PATH.read_text(encoding="utf-8") if config.PROFILE_PATH.exists() else ""
             config.PROFILE_PATH.write_text(bak.read_text(encoding="utf-8"), encoding="utf-8")
             if current:
                 bak.write_text(current, encoding="utf-8")
             db.clear_scores(self.conn)
-            return telegram.send("↩️ 已還原上一版評分規則（再執行一次 /profile undo 可以換回來）。", chat_id)
-        return telegram.send("用法：/profile　/profile set …　/profile undo，或直接傳 .md 檔", chat_id)
+            return chat.send("↩️ 已還原上一版評分規則（再執行一次 /profile undo 可以換回來）。")
+        return chat.send("用法：/profile　/profile set …　/profile undo，或直接傳 .md 檔")
 
-    def handle_document(self, chat_id, doc: dict):
+    def handle_document(self, chat, doc: dict):
         name = (doc.get("file_name") or "").lower()
         if not name.endswith((".md", ".txt", ".markdown")):
-            return telegram.send("只接受 .md 或 .txt 檔，用來更新評分規則。", chat_id)
+            return chat.send("只接受 .md 或 .txt 檔，用來更新評分規則。")
         try:
             raw = telegram.download(doc["file_id"], PROFILE_MAX_BYTES)
             content = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
-            return telegram.send("檔案不是 UTF-8 編碼，沒有更新。", chat_id)
+            return chat.send("檔案不是 UTF-8 編碼，沒有更新。")
         except Exception as e:  # noqa: BLE001
-            return telegram.send(f"下載失敗：{esc(e)}", chat_id)
-        return telegram.send(self.save_profile(content), chat_id)
+            return chat.send(f"下載失敗：{esc(e)}")
+        return chat.send(self.save_profile(content))
 
-    def handle(self, chat_id, text: str):
+    def handle(self, chat, text: str):
+        if not hasattr(chat, "send"):  # 相容：直接給 Telegram chat id
+            chat = TgChat(chat)
         m = re.match(r"\s*(\S+)[ \t]*(.*)", text, re.S)
         cmd, arg = (m.group(1), m.group(2)) if m else ("", "")
         cmd = cmd.split("@")[0].lower().lstrip("/")
         arg = arg.strip()
-        reply = lambda t, **k: telegram.send(t, chat_id, **k)  # noqa: E731
+        reply = lambda t, **k: chat.send(t, **k)  # noqa: E731
 
+        note = SLACK_NOTE if chat.platform == "slack" else ""
         if cmd in ("help_all", "helpall") or (cmd == "help" and arg.lower() in ("all", "full")):
-            return reply(HELP_FULL)
+            return reply(note + HELP_FULL)
         if cmd in ("start", "help"):
-            return reply(HELP)
+            return reply(note + HELP)
         if cmd == "settings":
             return reply(self.settings_text())
         if cmd == "kw":
@@ -879,22 +870,22 @@ class Bot:
             return reply(self.cmd_watch(arg))
         if cmd == "applied":
             if arg.lower() in ("", "list", "all"):
-                return self.cmd_page(chat_id, "A" if arg.lower() == "all" else "a", "")
+                return self.cmd_page(chat, "A" if arg.lower() == "all" else "a", "")
             return reply(self.cmd_applied(arg))
         if cmd == "profile":
-            return self.cmd_profile(chat_id, arg)
+            return self.cmd_profile(chat, arg)
         if cmd in ("history", "search"):
-            return self.cmd_page(chat_id, "h", arg)
+            return self.cmd_page(chat, "h", arg)
         if cmd == "stats":
-            return self.cmd_stats(chat_id, arg)
+            return self.cmd_stats(chat, arg)
         if cmd == "export":
-            return self.cmd_export(chat_id, arg)
+            return self.cmd_export(chat, arg)
         if cmd == "low":
-            return self.cmd_page(chat_id, "l", arg)
+            return self.cmd_page(chat, "l", arg)
         if cmd == "queue":
-            return self.cmd_page(chat_id, "q", arg)
+            return self.cmd_page(chat, "q", arg)
         if cmd in ("add_interested", "addinterested", "interest"):
-            return self.cmd_add_interested(chat_id, arg)
+            return self.cmd_add_interested(chat, arg)
         if cmd == "interested":
             return reply(self.cmd_interested(arg))
         if cmd == "score":
@@ -952,14 +943,12 @@ class Bot:
             {"text": ("✅ " if s.get(k, True) else "⬜ ") + LABELS[k], "callback_data": f"src:{k}"}
             for k in row] for row in rows]}
 
-    def job_action(self, cq: dict, val: str):
+    def job_action(self, click, val: str):
         """日報職缺按鈕：o 展開、c 收起、a 已投遞、s 不要、i 關注公司、x 排除公司。"""
-        msg = cq.get("message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
         act, _, rest = val.partition(":")
         jid = rest.rsplit(":", 1)[-1]
         refs, extra = [], []  # 從原本的按鈕還原這則訊息有哪些職缺；其他按鈕（例如翻頁）原樣保留
-        for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []):
+        for row in click.kb.get("inline_keyboard", []):
             if not any((b.get("callback_data") or "").startswith("j:") for b in row):
                 extra.append(row)
                 continue
@@ -969,12 +958,11 @@ class Bot:
                     refs.append((int(parts[2]), parts[3]))
         row = db.history_job(self.conn, jid)
         if not row:
-            return telegram.call("answerCallbackQuery", callback_query_id=cq["id"],
-                                 text="找不到這筆職缺（推送紀錄只保留一年）", show_alert=True)
+            return click.answer("找不到這筆職缺（推送紀錄只保留一年）", alert=True)
         uid, title, company, url, status = row
-        toast, open_jid, follow = "", None, None
+        toast, open_jid, follow, info = "", None, None, False
         if act == "o":
-            open_jid = jid
+            open_jid, info = jid, True
             toast = f"{title} — {company}"
         elif act == "a":
             if status == "applied":
@@ -989,7 +977,7 @@ class Bot:
             toast = "已取消" if status is None else "🙈 已標記不要"
         elif act in ("i", "x"):
             if not company:
-                return telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text="這筆職缺沒有公司名稱")
+                return click.answer("這筆職缺沒有公司名稱")
             if act == "i":
                 added = self.add_interests("c", [company])
                 status = "interest"
@@ -1005,81 +993,67 @@ class Bot:
                 toast = f"🚫 已排除 {company}（/exclude del {company} 可還原）"
         if act in ("a", "s", "i", "x"):
             db.set_status(self.conn, jid, status)
-        telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text=toast[:200])
+        click.answer(toast, info=info)
         if refs:
             kb = summary.job_keyboard(refs, db.statuses(self.conn, [j for _n, j in refs]), open_jid,
                                       {"status": status, "company": company})
             kb["inline_keyboard"] += extra
-            try:
-                telegram.call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"], reply_markup=kb)
-            except RuntimeError:
-                pass
+            click.edit_kb(kb)
         if follow:
-            self.suggest_watch(chat_id, follow)
+            self.suggest_watch(click.chat, follow)
         return None
 
     def handle_callback(self, cq: dict):
-        kind, _, val = (cq.get("data") or "").partition(":")
-        msg = cq.get("message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
-        kb = None
+        """Telegram 按鈕。"""
+        return self.handle_click(TgClick(cq))
+
+    def handle_click(self, click):
+        kind, _, val = click.data.partition(":")
+        chat = click.chat
         if kind == "j":
-            return self.job_action(cq, val)
+            return self.job_action(click, val)
         if kind == "pg":
-            return self.page_turn(cq, val)
+            return self.page_turn(click, val)
         if kind == "ap":
-            return self.applied_action(cq, val)
+            return self.applied_action(click, val)
         if kind == "lo":
-            return self.low_action(cq, val)
+            return self.low_action(click, val)
         if kind == "int":
-            telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
+            click.answer()
             which, _, key = val.partition(":")
             pend = db.kv_get(self.conn, "interest_pending", {}) or {}
             items = pend.pop(key, None)
             db.kv_set(self.conn, "interest_pending", pend)
             if not items or which not in ("c", "t"):
-                return telegram.send("這個按鈕已失效，請重新輸入 /add_interested", chat_id)
+                return chat.send("這個按鈕已失效，請重新輸入 /add_interested")
             added = self.add_interests(which, items)
             label = "企業" if which == "c" else "方向"
-            try:
-                telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"],
-                              text=f"已加入關注{label}：{esc('、'.join(added) or '（都已在清單中）')}", parse_mode="HTML")
-            except RuntimeError:
-                pass
+            click.edit(f"已加入關注{label}：{esc('、'.join(added) or '（都已在清單中）')}")
             if which == "c":
                 for c in added:
-                    self.suggest_watch(chat_id, c)
+                    self.suggest_watch(chat, c)
             return None
         if kind == "iw":
-            telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
+            click.answer()
             pend = db.kv_get(self.conn, "watch_suggest", {}) or {}
             entry = pend.pop(val, None)
             db.kv_set(self.conn, "watch_suggest", pend)
             if not entry:
-                return telegram.send("這個按鈕已失效", chat_id)
+                return chat.send("這個按鈕已失效")
             s = self.s
             if not any(w["ats"] == entry["ats"] and w["slug"].lower() == entry["slug"].lower() for w in s["watch"]):
                 s["watch"].append(entry)
                 self.save(s)
-            try:
-                telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"],
-                              text=f"✅ 已加入官網監看：{esc(entry['name'])}（{ATS_LABELS.get(entry['ats'], entry['ats'])}）。"
-                                   "下次 /check 或排程時檢查。", parse_mode="HTML")
-            except RuntimeError:
-                pass
+            click.edit(f"✅ 已加入官網監看：{esc(entry['name'])}（{ATS_LABELS.get(entry['ats'], entry['ats'])}）。"
+                       "下次 /check 或排程時檢查。")
             return None
+        click.answer()
         if kind == "src" and val in SOURCES:
             s = self.s
             s["sources"][val] = not s["sources"].get(val, True)
             self.save(s)
-            kb = self.sources_kb()
-        telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
-        if kb and msg:
-            try:
-                telegram.call("editMessageReplyMarkup", chat_id=msg["chat"]["id"],
-                              message_id=msg["message_id"], reply_markup=kb)
-            except RuntimeError:
-                pass
+            click.edit_kb(self.sources_kb())
+        return None
 
     # ---------- 排程與子程序 ----------
     def start_run(self, extra: list[str]) -> bool:
@@ -1093,7 +1067,7 @@ class Bot:
             rc = self.proc.returncode
             if rc not in (0, 1):  # 1 = 另一個程序執行中
                 try:
-                    telegram.send(f"❌ 抓取程序異常結束（代碼 {rc}），請查看 journalctl -u {config.SERVICE_NAME}")
+                    notify.broadcast(f"❌ 抓取程序異常結束（代碼 {rc}），請查看 journalctl -u {config.SERVICE_NAME}")
                 except Exception:  # noqa: BLE001
                     log.exception("回報失敗")
             self.proc = None
@@ -1115,6 +1089,7 @@ class Bot:
 
     # ---------- 主迴圈 ----------
     def process_update(self, u: dict):
+        """Telegram 的一則更新。"""
         if "callback_query" in u:
             cq = u["callback_query"]
             if str((cq.get("message") or {}).get("chat", {}).get("id")) == config.TG_CHAT_ID:
@@ -1124,53 +1099,108 @@ class Bot:
         text = msg.get("text") or ""
         doc = msg.get("document")
         chat_id = str(msg.get("chat", {}).get("id", ""))
-        if (chat_id and chat_id == config.TG_CHAT_ID and msg.get("reply_to_message")
-                and self.handle_memo_reply(chat_id, msg)):
+        if not chat_id:
             return
-        if not chat_id or not (text.startswith("/") or doc):
+        chat = TgChat(chat_id)
+        if chat_id == config.TG_CHAT_ID and msg.get("reply_to_message") and self.handle_memo_reply(chat, msg):
+            return
+        if not (text.startswith("/") or doc):
             return
         if not config.TG_CHAT_ID:
-            telegram.send(f"你的 chat id 是 <code>{chat_id}</code>\n請填入 .env 的 TG_CHAT_ID 後重啟服務。", chat_id)
+            chat.send(f"你的 chat id 是 <code>{chat_id}</code>\n請填入 .env 的 TG_CHAT_ID 後重啟服務。")
             return
         if chat_id != config.TG_CHAT_ID:
             log.warning("忽略非擁有者的訊息 chat_id=%s", chat_id)
             return
         if doc:
-            self.handle_document(chat_id, doc)
+            self.handle_document(chat, doc)
         else:
-            self.handle(chat_id, text)
+            self.handle(chat, text)
 
-    def run_forever(self):
-        if config.TG_CHAT_ID:
-            try:
-                telegram.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
-            except Exception:  # noqa: BLE001
-                log.exception("setMyCommands 失敗")
-        log.info("bot 啟動")
+    def handle_slack(self, rtype: str, payload: dict):
+        """Slack 的一個事件：私訊文字當指令（不必加斜線）、按鈕點擊、輸入視窗送出。"""
+        if rtype == "events_api":
+            ev = payload.get("event") or {}
+            if (ev.get("type") != "message" or ev.get("channel_type") != "im"
+                    or ev.get("bot_id") or ev.get("subtype")):
+                return
+            if ev.get("user") != config.SLACK_USER_ID:
+                log.warning("忽略非擁有者的 Slack 訊息 user=%s", ev.get("user"))
+                return
+            text = slack.from_slack(ev.get("text") or "").strip()
+            if text:
+                self.handle(slack.SlackChat(ev["channel"]), text)
+            return
+        if rtype != "interactive" or (payload.get("user") or {}).get("id") != config.SLACK_USER_ID:
+            return
+        if payload.get("type") == "block_actions":
+            self.handle_click(slack.SlackClick(payload))
+        elif payload.get("type") == "view_submission":
+            key, ch, value = slack.prompt_result(payload)
+            if key and value.strip() and ch:
+                self.save_memo(slack.SlackChat(ch), key, value)
+
+    def poll_telegram(self):
+        """背景執行緒：長輪詢 Telegram，把更新放進佇列交給主執行緒。"""
+        offset = self.offset
         while True:
             try:
-                updates = telegram.call("getUpdates", _timeout=40, timeout=25, offset=self.offset,
+                updates = telegram.call("getUpdates", _timeout=40, timeout=25, offset=offset,
                                         allowed_updates=["message", "callback_query"])
             except Exception as e:  # noqa: BLE001
                 log.warning("getUpdates 失敗：%s", e)
                 time.sleep(10)
-                updates = []
+                continue
             for u in updates:
-                self.offset = u["update_id"] + 1
-                db.kv_set(self.conn, "tg_offset", self.offset)
+                offset = u["update_id"] + 1
+                self.inbox.put(("tg", u))
+
+    def dispatch(self, item: tuple):
+        if item[0] == "tg":
+            u = item[1]
+            self.offset = u["update_id"] + 1
+            db.kv_set(self.conn, "tg_offset", self.offset)
+            self.process_update(u)
+        elif item[0] == "slack":
+            self.handle_slack(item[1], item[2])
+
+    def run_forever(self):
+        if config.TG_BOT_TOKEN and config.TG_CHAT_ID:
+            try:
+                telegram.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
+            except Exception:  # noqa: BLE001
+                log.exception("setMyCommands 失敗")
+        if config.TG_BOT_TOKEN:
+            threading.Thread(target=self.poll_telegram, daemon=True).start()
+        if slack.enabled():
+            try:
+                self.slack_client = slack.start(self.inbox)
+            except Exception:  # noqa: BLE001
+                log.exception("Slack 連線失敗")
+        log.info("bot 啟動")
+        ready = bool(config.TG_CHAT_ID) or slack.enabled()
+        last_check = 0.0
+        while True:
+            try:
+                item = self.inbox.get(timeout=5)
+            except queue.Empty:
+                item = None
+            if item:
                 try:
-                    self.process_update(u)
+                    self.dispatch(item)
                 except Exception:  # noqa: BLE001
                     log.exception("處理訊息失敗")
             self.reap()
-            if config.TG_CHAT_ID:
+            if ready and time.time() - last_check >= 20:
+                last_check = time.time()
                 self.check_schedule()
+
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    if not config.TG_BOT_TOKEN:
-        sys.exit("請在 .env 設定 TG_BOT_TOKEN")
+    if not (config.TG_BOT_TOKEN or slack.enabled()):
+        sys.exit("請在 .env 設定 TG_BOT_TOKEN，或 Slack 的 SLACK_BOT_TOKEN、SLACK_APP_TOKEN、SLACK_USER_ID")
     Bot().run_forever()
 
 

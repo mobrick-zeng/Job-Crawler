@@ -22,6 +22,10 @@ _load_dotenv(ROOT / ".env")
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+# Slack（選填；三項都設定才啟用，與 Telegram 並用）
+SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")   # xoxb-
+SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN", "")   # xapp-（Socket Mode）
+SLACK_USER_ID = os.environ.get("SLACK_USER_ID", "")       # 只回應這個帳號
 DB_PATH = ROOT / os.environ.get("DB_PATH", "data/jobbot.db")
 TZ_NAME = os.environ.get("TZ_NAME", "Asia/Taipei")
 # systemd 服務名稱（同一台機器跑多份時各自不同；由 install.sh 寫入 service 檔）

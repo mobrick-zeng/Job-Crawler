@@ -16,7 +16,7 @@ import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, pending, process, salary, scoring, summary, telegram
+from . import config, db, notify, pending, process, salary, scoring, summary
 from .models import Job
 from .sources import SOURCES, ats, linkedin_detail, linkedin_email
 
@@ -127,7 +127,7 @@ def _keys(jobs: list[Job]) -> list[str]:
 def run_daily(args, settings, conn, today) -> int:
     if not (settings["main"]["keywords"] or settings["backup"]["keywords"]):
         msg = "還沒有設定關鍵字，請先用 /kw main add 或 /kw backup add"
-        print(msg) if args.dry_run else telegram.send(msg)
+        print(msg) if args.dry_run else notify.broadcast(msg)
         return 0
     raw, errors, skipped = collect(settings, conn, args.source, args.force, args.dry_run)
     ats_err = db.kv_get(conn, "ats_errors") or []
@@ -161,7 +161,7 @@ def run_daily(args, settings, conn, today) -> int:
             print(m, "\n" + "=" * 40)
         return 0
     for m in msgs:
-        telegram.send(m, reply_markup=m.kb) if m.kb else telegram.send(m)
+        notify.broadcast(m, m.kb)
     shown = sorted(kept, key=lambda j: -(j.score or 5))[: settings.get("max_items", 40)]
     db.mark_seen(conn, _keys(shown) + _keys(low))
     db.add_history(conn, shown + expired)
@@ -188,7 +188,7 @@ def run_ats(args, settings, conn, today) -> int:
         return 0
     db.kv_set(conn, "ats_errors", errors)
     for m in msgs:
-        telegram.send(m, reply_markup=m.kb) if m.kb else telegram.send(m)
+        notify.broadcast(m, m.kb)
     db.mark_seen(conn, _keys(kept) + _keys(low))
     db.add_history(conn, kept)
     db.add_low(conn, low)

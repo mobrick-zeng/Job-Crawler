@@ -18,6 +18,7 @@ os.environ["TG_BOT_TOKEN"] = "x"
 os.environ.pop("ANTHROPIC_API_KEY", None)
 
 from jobbot import config, db, process, salary, scoring, summary  # noqa: E402
+from jobbot.chat import TgChat  # noqa: E402
 from jobbot.models import Job  # noqa: E402
 from jobbot.sources import ats, cake, linkedin_detail, linkedin_email, s104  # noqa: E402
 
@@ -562,6 +563,132 @@ class PendingTest(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT description FROM history WHERE uid='104:h2'").fetchone(), ("d",))
         self.assertEqual(db.history_job(conn, db.job_id("104:h2"))[0], "104:h2")
 
+class FakeSlack:
+    """記錄呼叫的假 Slack WebClient。"""
+    def __init__(self):
+        self.calls = []
+
+    def _rec(self, name, **k):
+        self.calls.append((name, k))
+        return {"ts": f"{len(self.calls)}.0", "channel": {"id": "D1"}, "ok": True}
+
+    def __getattr__(self, name):
+        if name.startswith(("chat_", "views_", "files_", "conversations_")):
+            return lambda **k: self._rec(name, **k)
+        raise AttributeError(name)
+
+    def last(self, name):
+        return [k for n, k in self.calls if n == name][-1]
+
+
+class SlackTest(unittest.TestCase):
+    def setUp(self):
+        from jobbot import bot, slack
+        self.slack, self.bot_mod = slack, bot
+        self.fake = FakeSlack()
+        self.patches = [mock.patch.object(slack, "_client", self.fake), mock.patch.object(slack, "_dm", None),
+                        mock.patch.object(config, "SLACK_BOT_TOKEN", "xoxb-t"),
+                        mock.patch.object(config, "SLACK_APP_TOKEN", "xapp-t"),
+                        mock.patch.object(config, "SLACK_USER_ID", "U1")]
+        for p in self.patches:
+            p.start()
+        self.b = bot.Bot()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_mrkdwn(self):
+        sl = self.slack
+        t = sl.to_mrkdwn('<b>職缺日報</b>：<a href="https://x.com/a?b=1&amp;c=2">PM | Lead</a> 用 /help_all 或 '
+                         '<code>/kw main add x</code>，&quot;q&quot; <i>註</i> https://x.com/kw')
+        self.assertIn("\u200b*職缺日報*\u200b", t)
+        self.assertIn("<https://x.com/a?b=1&amp;c=2|PM ｜ Lead>", t)
+        self.assertIn("`help_all`", t)
+        self.assertIn("`kw main add x`", t)
+        self.assertIn('"q"', t)
+        self.assertIn("https://x.com/kw", t)  # 網址裡的 /kw 不動
+        self.assertEqual(sl.from_slack("applied <https://a.com/x?y=1&amp;z=2> &lt;備註&gt; “AND”"),
+                         'applied https://a.com/x?y=1&z=2 <備註> "AND"')
+        long = "\n\n".join("x" * 1000 for _ in range(7))
+        blks = sl.blocks(long, {"inline_keyboard": [[{"text": "1", "callback_data": "j:o:1:a"}]]})
+        self.assertTrue(all(len(b["text"]["text"]) <= 3000 for b in blks if b["type"] == "section"))
+        self.assertEqual(sl.kb_from_blocks(blks), {"inline_keyboard": [[{"text": "1", "callback_data": "j:o:1:a"}]]})
+
+    def test_dm_commands_and_owner_check(self):
+        ev = lambda text, user="U1", **k: ("events_api", {"event": {  # noqa: E731
+            "type": "message", "channel_type": "im", "channel": "D1", "user": user, "text": text, **k}})
+        self.b.dispatch(("slack", *ev("region add Vietnam")))
+        self.assertIn("Vietnam", db.load_settings(self.b.conn)["main"]["regions"])
+        reply = self.fake.last("chat_postMessage")
+        self.assertEqual(reply["channel"], "D1")
+        self.assertIn("Vietnam", reply["blocks"][0]["text"]["text"])
+        n = len(self.fake.calls)
+        self.b.dispatch(("slack", *ev("region add Laos", user="U2")))  # 不是擁有者
+        self.b.dispatch(("slack", *ev("region add Laos", bot_id="B1")))  # bot 自己的訊息
+        self.assertEqual(len(self.fake.calls), n)
+        self.b.dispatch(("slack", *ev("help")))
+        self.assertIn("指令不用加斜線", self.fake.last("chat_postMessage")["blocks"][0]["text"]["text"])
+
+    def test_buttons_and_memo_modal(self):
+        conn = self.b.conn
+        j = job(source_id="sl1", line="main", score=8, title="Custody Lead", company="Slackco", url="https://s/1")
+        db.add_history(conn, [j])
+        [m] = summary.build([j], db.load_settings(conn), {}, [])
+        blks = self.slack.blocks(m, m.kb)
+        jid = db.job_id(j.uid)
+        click = lambda value, blocks: ("interactive", {  # noqa: E731
+            "type": "block_actions", "user": {"id": "U1"}, "channel": {"id": "D1"}, "trigger_id": "T1",
+            "message": {"ts": "9.9", "blocks": blocks}, "actions": [{"value": value}]})
+        self.b.dispatch(("slack", *click(f"j:o:1:{jid}", blks)))
+        upd = self.fake.last("chat_update")
+        self.assertEqual(upd["ts"], "9.9")
+        texts = [e["text"]["text"] for b in upd["blocks"] if b["type"] == "actions" for e in b["elements"]]
+        self.assertIn("▶1", texts)
+        self.assertTrue(any(b["type"] == "section" for b in upd["blocks"]))  # 職缺內容保留
+        self.assertNotIn("chat_postEphemeral", [n for n, _ in self.fake.calls])  # 展開只是資訊，不另外提示
+        self.b.dispatch(("slack", *click(f"j:a:{jid}", upd["blocks"])))
+        self.assertIn("已記錄投遞", self.fake.last("chat_postEphemeral")["text"])
+        self.assertIn("https://s/1", [r[0] for r in db.list_applied(conn)])
+        # 投遞進度：加備註用輸入視窗
+        self.b.dispatch(("slack", "events_api", {"event": {"type": "message", "channel_type": "im", "channel": "D1",
+                                                            "user": "U1", "text": "applied"}}))
+        msg = self.fake.last("chat_postMessage")
+        aid = db.job_id("https://s/1")
+        self.b.dispatch(("slack", *click(f"ap:m::{aid}:a:0", msg["blocks"])))
+        view = self.fake.last("views_open")["view"]
+        self.assertEqual(self.fake.last("views_open")["trigger_id"], "T1")
+        self.b.dispatch(("slack", "interactive", {
+            "type": "view_submission", "user": {"id": "U1"},
+            "view": {"private_metadata": view["private_metadata"],
+                     "state": {"values": {"prompt": {"text": {"value": "一面約週五"}}}}}}))
+        self.assertTrue(db.applied_by_aid(conn, aid)[6].endswith("一面約週五"))
+        self.assertIn("已加入備註", self.fake.last("chat_postMessage")["blocks"][0]["text"]["text"])
+        conn.execute("DELETE FROM applied")
+        conn.commit()
+
+    def test_export_and_broadcast(self):
+        from jobbot import notify
+        conn = self.b.conn
+        db.add_applied(conn, "https://s/2", "", "Export Co")
+        self.addCleanup(lambda: (conn.execute("DELETE FROM applied"), conn.commit()))
+        self.b.dispatch(("slack", "events_api", {"event": {"type": "message", "channel_type": "im", "channel": "D1",
+                                                            "user": "U1", "text": "export applied"}}))
+        up = self.fake.last("files_upload_v2")
+        self.assertTrue(up["filename"].startswith("applied-"))
+        self.assertIn("Export Co", up["file"].decode("utf-8-sig"))
+        tg = []
+        with mock.patch.object(config, "TG_BOT_TOKEN", "t"), mock.patch.object(config, "TG_CHAT_ID", "42"), \
+             mock.patch("jobbot.telegram.send", lambda t, c=None, **k: tg.append((t, c, k))):
+            notify.broadcast("<b>日報</b>", {"inline_keyboard": [[{"text": "1", "callback_data": "j:o:1:x"}]]})
+        self.assertEqual(tg[0][1], "42")
+        self.assertEqual(self.fake.last("conversations_open")["users"], "U1")
+        self.assertEqual(self.fake.last("chat_postMessage")["blocks"][-1]["type"], "actions")
+        with mock.patch.object(config, "TG_BOT_TOKEN", "t"), mock.patch.object(config, "TG_CHAT_ID", "42"), \
+             mock.patch("jobbot.telegram.send", side_effect=RuntimeError("tg down")):
+            notify.broadcast("只有 Slack 成功也不算失敗")
+
+
 class ScoringTest(unittest.TestCase):
     def test_disabled_without_key(self):
         self.assertFalse(scoring.enabled())
@@ -899,11 +1026,11 @@ class BotTest(unittest.TestCase):
 
             with mock.patch.object(self.bot_mod.linkedin_detail, "enrich", fake_enrich), \
                  mock.patch.object(self.bot_mod.scoring, "score_jobs", fake_score):
-                self.b.rescore_low("linkedin:999", 42)  # 直接跑背景工作的內容
+                self.b.rescore_low("linkedin:999", TgChat(42))  # 直接跑背景工作的內容
             self.assertIn("6.0 → 7.4（達到門檻", sent[-1][0])
             self.assertEqual(db.low_by_lid(conn, li)[8], 7.4)
             with mock.patch.object(self.bot_mod.linkedin_detail, "enrich", lambda jobs, limit=None: (0, "429")):
-                self.b.rescore_low("linkedin:999", 42)
+                self.b.rescore_low("linkedin:999", TgChat(42))
             self.assertIn("抓不到 LinkedIn 內文", sent[-1][0])
             res = {"chat": {"id": 42}, "message_id": 9}
             self.b.handle_callback({"id": "y", "data": f"lo:p::{li}::", "message": res})  # 結果訊息上的推送
@@ -954,7 +1081,7 @@ class BotTest(unittest.TestCase):
         self.assertIn("v1", prof.read_text(encoding="utf-8"))
         h("/profile set 太短")
         self.assertIn("太短", self.sent[-1])
-        self.b.handle_document("42", {"file_id": "f", "file_name": "photo.jpg"})
+        self.b.handle_document(TgChat("42"), {"file_id": "f", "file_name": "photo.jpg"})
         self.assertIn("只接受", self.sent[-1])
         for f in (prof, bak):
             f.unlink(missing_ok=True)
