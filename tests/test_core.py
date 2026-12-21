@@ -808,6 +808,54 @@ class BotTest(unittest.TestCase):
         conn = db.connect()
         self.assertEqual(db.list_progress(conn)[0][1:], ("https://old", "Old", 100, "applied", 100, None))
 
+    def test_stats_and_export(self):
+        import csv as _csv
+        import io as _io
+        conn = self.b.conn
+        conn.execute("DELETE FROM history")
+        conn.execute("DELETE FROM applied")
+        conn.execute("DELETE FROM low_jobs")
+        conn.commit()
+        self.addCleanup(lambda: (conn.execute("DELETE FROM applied"), conn.commit()))
+        db.add_history(conn, [job(source_id="st1", source="linkedin", title="Head of Custody", company="Acme",
+                                  line="main", score=8.6, description="內文, 含逗號\n換行"),
+                              job(source_id="st2", title="PM", company="Acme", line="backup", score=7.2)])
+        conn.execute("UPDATE history SET ts=ts-8*86400 WHERE uid='104:st2'")  # 上週
+        db.set_status(conn, db.job_id("linkedin:st1"), "applied")
+        db.add_applied(conn, "https://x/1", "", "Acme｜Head")
+        db.set_progress(conn, "https://x/1", status="interview")
+        sent, docs = [], []
+        with mock.patch.object(self.bot_mod.telegram, "send", lambda t, c=None, **k: sent.append(t)), \
+             mock.patch.object(self.bot_mod.telegram, "send_document",
+                               lambda name, data, cap="", c=None: docs.append((name, data, cap))):
+            self.b.handle("42", "/stats")
+            t = sent[-1]
+            self.assertIn("推送 2 筆（主線 1、備案線 1）", t)
+            self.assertIn("LinkedIn 1", t)
+            self.assertIn("8–9 1 · 7–8 1", t)
+            self.assertIn("✅ 已投 1", t)
+            self.assertIn("Acme（2）", t)
+            self.assertIn("每週推送", t)
+            self.assertIn("🗣️ 面試中 1", t)
+            self.assertIn("100%", t)
+            self.b.handle("42", "/stats 5")
+            self.assertIn("推送 1 筆", sent[-1])
+            self.b.handle("42", "/stats abc")
+            self.assertIn("用法", sent[-1])
+            self.b.handle("42", "/export")
+            self.assertEqual(len(docs), 2)  # 低分沒資料就略過
+            self.assertIn("低分沒推送：沒有資料", sent[-1])
+            name, data, cap = docs[0]
+            self.assertTrue(name.startswith("history-") and data.startswith("\ufeff".encode()))
+            rows = list(_csv.reader(_io.StringIO(data.decode("utf-8-sig"))))
+            self.assertEqual(rows[0][:4], ["推送時間", "線", "來源", "職稱"])
+            first = [r for r in rows[1:] if r[3] == "Head of Custody"][0]
+            self.assertEqual((first[1], first[2], first[9], first[10]), ("主線", "LinkedIn", "已投遞", "內文, 含逗號\n換行"))
+            self.assertIn("（2 筆）", cap)
+            self.assertIn("面試中", docs[1][1].decode("utf-8-sig"))
+            self.b.handle("42", "/export nope")
+            self.assertIn("用法", sent[-1])
+
     def test_add_interested(self):
         b = self.bot_mod
         with mock.patch.object(b, "find_board", return_value=("greenhouse", "acme", 5)), \

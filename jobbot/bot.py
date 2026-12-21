@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, pending, process, scoring, summary, telegram
+from . import config, db, pending, process, scoring, stats, summary, telegram
 from .sources import LABELS, SOURCES
 from .sources.ats import LABELS as ATS_LABELS, fetch_board, find_board, parse_watch_arg
 from .telegram import esc
@@ -43,6 +43,7 @@ HELP = """<b>📖 指令說明</b>
 <b>💡 關注</b>　<code>/add_interested Acme</code>　/interested
 <b>📮 投遞進度</b>　/applied　<code>/applied 網址 備註</code>
 <b>🔎 查詢</b>　/history 推送紀錄　/low 低分　/queue 待補
+<b>📊 統計</b>　/stats　<code>/stats 90</code>　/export 匯出 CSV
 <code>/history custody</code>（也搜內文）
 <b>🔘 日報按鈕</b>　點職缺編號 → ✅已投 🙈不要 💡關注 🚫排除
 <b>📝 評分規則</b>　/profile 查看；傳 .md 檔更新
@@ -113,6 +114,12 @@ LinkedIn 支援 AND／OR／引號
 <code>/low custody</code> — 搜尋
 /queue — 待補佇列：只有標題、等補內文或重評的職缺
 
+<b>📊 統計與匯出</b>
+/stats — 近 30 天：推送數、來源、分數分布、按鈕標記、每週推送、投遞結果
+<code>/stats 90</code> — 指定天數（1–365）
+/export — 匯出推送紀錄（含內文）、低分職缺、投遞進度三個 CSV，Excel 可直接開
+<code>/export applied</code> — 只匯出一種（history／low／applied）
+
 <b>🔘 日報職缺按鈕</b>
 每則日報下方有職缺編號，點編號展開操作：
 ✅ 已投遞 — 記入 /applied，之後再出現標「已投過」（再點取消）
@@ -143,7 +150,7 @@ COMMANDS = [
     ("salary", "年薪門檻"), ("level", "備案線職級字 add/del/list"), ("exclude", "排除字 add/del/list"), ("conflict", "衝突標註 add/del/list"),
     ("score", "評分門檻"), ("label", "兩條線的標題"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
     ("add_interested", "新增關注企業／方向"), ("interested", "關注清單：查看／刪除"),
-    ("applied", "投遞進度：狀態／備註"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("low", "低分沒推送的職缺"), ("queue", "待補佇列"), ("sources", "開關來源"), ("time", "每日推送時間"),
+    ("applied", "投遞進度：狀態／備註"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("low", "低分沒推送的職缺"), ("queue", "待補佇列"), ("stats", "統計"), ("export", "匯出 CSV"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"), ("help_all", "完整指令說明"),
 ]
 
@@ -625,6 +632,29 @@ class Bot:
         telegram.send(f"📝 已加入備註：{esc(text[:300])}\n/applied 查看投遞進度", chat_id)
         return True
 
+    # ---------- 統計與匯出 ----------
+    def cmd_stats(self, chat_id, arg: str):
+        a = arg.strip().rstrip("天d")
+        if a and not (a.isdigit() and 1 <= int(a) <= 365):
+            return telegram.send("用法：/stats（近 30 天）或 /stats 7、/stats 90（1–365 天）", chat_id)
+        return telegram.send(stats.stats_text(self.conn, int(a or 30), self.tz), chat_id)
+
+    def cmd_export(self, chat_id, arg: str):
+        a = arg.strip().lower()
+        kinds = list(stats.EXPORTS) if a in ("", "all") else [a]
+        if any(k not in stats.EXPORTS for k in kinds):
+            return telegram.send("用法：/export（全部）或 /export history｜low｜applied", chat_id)
+        for k in kinds:
+            name, data, n = stats.export_csv(self.conn, k, self.tz)
+            if not n:
+                telegram.send(f"{stats.EXPORTS[k][0]}：沒有資料，略過", chat_id)
+                continue
+            try:
+                telegram.send_document(name, data, f"{stats.EXPORTS[k][0]}（{n} 筆）", chat_id)
+            except Exception as e:  # noqa: BLE001
+                telegram.send(f"{stats.EXPORTS[k][0]} 匯出失敗：{esc(e)}", chat_id)
+        return None
+
     def cmd_page(self, chat_id, kind: str, query: str):
         qkey = ""
         if query:  # 查詢字串存起來，按鈕只帶短代號（按鈕資料上限 64 bytes）
@@ -745,6 +775,10 @@ class Bot:
             return self.cmd_profile(chat_id, arg)
         if cmd in ("history", "search"):
             return self.cmd_page(chat_id, "h", arg)
+        if cmd == "stats":
+            return self.cmd_stats(chat_id, arg)
+        if cmd == "export":
+            return self.cmd_export(chat_id, arg)
         if cmd == "low":
             return self.cmd_page(chat_id, "l", arg)
         if cmd == "queue":

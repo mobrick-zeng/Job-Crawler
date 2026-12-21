@@ -38,6 +38,19 @@ def send(text: str, chat_id: str | int | None = None, **extra):
     )
 
 
+def send_document(filename: str, data: bytes, caption: str = "", chat_id: str | int | None = None):
+    """傳檔案給使用者（Telegram bot 上傳上限 50 MB）。"""
+    if not config.TG_BOT_TOKEN:
+        raise RuntimeError("未設定 TG_BOT_TOKEN")
+    url = f"https://api.telegram.org/bot{config.TG_BOT_TOKEN}/sendDocument"
+    r = requests.post(url, data={"chat_id": chat_id or config.TG_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
+                      files={"document": (filename, data, "text/csv")}, timeout=120)
+    res = r.json()
+    if not res.get("ok"):
+        raise RuntimeError(f"Telegram sendDocument 失敗：{res.get('description')}")
+    return res["result"]
+
+
 def split_blocks(blocks: list[str], limit: int = MAX_LEN - 96) -> list[str]:
     """把多個區塊組成數則訊息，每則不超過長度上限，區塊不會被切開。"""
     return [text for text, _refs in split_groups([(b, None) for b in blocks], limit)]
