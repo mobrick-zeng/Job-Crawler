@@ -216,11 +216,26 @@ def statuses(conn, jids: Iterable[str]) -> dict[str, str]:
     return dict(conn.execute(f"SELECT jid, status FROM history WHERE jid IN ({q}) AND status IS NOT NULL", jids))
 
 
-def search_history(conn, query: str = "", limit: int = 20) -> list[tuple]:
-    sql = "SELECT ts, line, title, company, location, url, score FROM history"
-    params: list = []
+def _page(conn, table: str, cols: str, fields: tuple, query: str, offset: int, limit: int) -> tuple[int, list]:
+    where, params = "", []
     if query:
-        sql += " WHERE title LIKE ? OR company LIKE ? OR location LIKE ?"
-        params = [f"%{query}%"] * 3
-    sql += " ORDER BY ts DESC, score DESC LIMIT ?"
-    return conn.execute(sql, [*params, limit]).fetchall()
+        where = " WHERE " + " OR ".join(f"{f} LIKE ?" for f in fields)
+        params = [f"%{query}%"] * len(fields)
+    total = conn.execute(f"SELECT COUNT(*) FROM {table}{where}", params).fetchone()[0]
+    rows = conn.execute(f"SELECT {cols} FROM {table}{where} ORDER BY ts DESC, score DESC LIMIT ? OFFSET ?",
+                        [*params, limit, offset]).fetchall()
+    return total, rows
+
+
+def search_history(conn, query: str = "", offset: int = 0, limit: int = 20) -> tuple[int, list[tuple]]:
+    """推送紀錄：搜尋職稱、公司、地點、內文。回傳 (總筆數, 這一頁)；
+    每列 (ts, line, title, company, location, url, score, jid, status)"""
+    return _page(conn, "history", "ts, line, title, company, location, url, score, jid, status",
+                 ("title", "company", "location", "description"), query, offset, limit)
+
+
+def search_low(conn, query: str = "", offset: int = 0, limit: int = 20) -> tuple[int, list[tuple]]:
+    """低分沒推送的職缺：搜尋職稱、公司、地點、評分理由。
+    每列 (ts, line, title, company, location, url, score, reason)"""
+    return _page(conn, "low_jobs", "ts, line, title, company, location, url, score, reason",
+                 ("title", "company", "location", "reason"), query, offset, limit)

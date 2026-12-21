@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import tempfile
 import unittest
 from datetime import date
@@ -459,10 +460,10 @@ class RetentionTest(unittest.TestCase):
         db.add_history(conn, [job(source_id="h1", title="Head of Custody", company="Zodia", line="main",
                                   location="Singapore", score=8.6),
                               job(source_id="h2", title="資深產品經理", company="某科技")])
-        rows = db.search_history(conn, "custody")
-        self.assertEqual([r[2] for r in rows], ["Head of Custody"])
-        self.assertGreaterEqual(len(db.search_history(conn, "")), 2)
-        self.assertEqual(db.search_history(conn, "不存在"), [])
+        total, rows = db.search_history(conn, "custody")
+        self.assertEqual(([r[2] for r in rows], total), (["Head of Custody"], 1))
+        self.assertGreaterEqual(db.search_history(conn, "")[0], 2)
+        self.assertEqual(db.search_history(conn, "不存在"), (0, []))
 
 
 class PendingTest(unittest.TestCase):
@@ -705,6 +706,55 @@ class BotTest(unittest.TestCase):
         self.assertEqual(db.statuses(self.b.conn, [jid]), {jid: "interest"})
         db.add_history(self.b.conn, [j1])  # 再推送一次：狀態保留
         self.assertEqual(db.statuses(self.b.conn, [jid]), {jid: "interest"})
+
+    def test_paged_queries(self):
+        from jobbot import pending
+        conn = self.b.conn
+        conn.execute("DELETE FROM history")
+        conn.execute("DELETE FROM low_jobs")
+        db.add_history(conn, [job(source_id=f"pg{i}", title=f"Custody PM {i}", company=f"Co{i}", line="main",
+                                  score=8, description="tokenization desk") for i in range(10)])
+        db.add_low(conn, [job(source_id="lowx", title="Junior Analyst", company="Lowco", score=3.5)])
+        conn.execute("UPDATE low_jobs SET reason='年資不符' WHERE uid='104:lowx'")
+        conn.commit()
+        sent, calls = [], []
+        fake_send = lambda t, c=None, **k: sent.append((t, k.get("reply_markup")))  # noqa: E731
+        fake_call = lambda method, **k: calls.append((method, k)) or {}  # noqa: E731
+        with mock.patch.object(self.bot_mod.telegram, "send", fake_send), \
+             mock.patch.object(self.bot_mod.telegram, "call", fake_call):
+            self.b.handle("42", "/search tokenization")  # 搜內文
+            text, kb = sent[-1]
+            self.assertIn("共 10 筆（第 1／2 頁）", text)
+            self.assertIn("8. ", text)
+            self.assertNotIn("9. ", text)
+            nav = kb["inline_keyboard"][-1]
+            self.assertEqual(nav[0]["text"], "下一頁 ▶")
+            msg = {"chat": {"id": 42}, "message_id": 3, "reply_markup": kb}
+            self.b.handle_callback({"id": "1", "data": nav[0]["callback_data"], "message": msg})
+            edit = calls[-1][1]
+            self.assertIn("9. ", edit["text"])
+            self.assertIn("tokenization", db.kv_get(conn, "page_query").values())
+            self.assertEqual(edit["reply_markup"]["inline_keyboard"][-1][0]["text"], "◀ 上一頁")
+            msg["reply_markup"] = edit["reply_markup"]  # 第二頁的職缺按鈕：翻頁按鈕要保留
+            first = edit["reply_markup"]["inline_keyboard"][0][0]
+            self.b.handle_callback({"id": "2", "data": first["callback_data"], "message": msg})
+            kb2 = calls[-1][1]["reply_markup"]["inline_keyboard"]
+            self.assertEqual(kb2[0][0]["text"], "▶9")
+            self.assertEqual(kb2[-1][0]["text"], "◀ 上一頁")
+            self.b.handle("42", "/low")
+            self.assertIn("Junior Analyst", sent[-1][0])
+            self.assertIn("年資不符", sent[-1][0])
+            self.b.handle("42", "/low 不存在")
+            self.assertIn("找不到", sent[-1][0])
+            db.kv_set(conn, pending.KEY, {"linkedin:q1": {"ts": time.time() - 2 * 86400, "job": {
+                "source": "linkedin", "source_id": "q1", "title": "Stablecoin Lead", "company": "Qco", "url": "https://q"}}})
+            db.put_score(conn, "linkedin:q1", 6.5, "r", "標題")
+            self.b.handle("42", "/queue")
+            self.assertIn("⭐6.5", sent[-1][0])
+            self.assertIn("已等 2 天 · 缺內文", sent[-1][0])
+            db.kv_set(conn, pending.KEY, {})
+            conn.execute("DELETE FROM scores WHERE uid='linkedin:q1'")
+            conn.commit()
 
     def test_add_interested(self):
         b = self.bot_mod
