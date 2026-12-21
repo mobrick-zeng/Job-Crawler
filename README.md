@@ -103,7 +103,7 @@ cd ~/job-alert-bot
 
 每筆職缺的卡片格式：
 ```
-職稱　⭐8.5
+1. 職稱　⭐8.5          ← 編號對應訊息下方的按鈕
 🏢 公司 · 📍 地點 · 遠端／混合／到班
 💰 薪資（沒寫就標示未提供）
 💬 Claude 的評分理由
@@ -129,6 +129,11 @@ cd ~/job-alert-bot
 | `/sources` | 每個來源一顆 ✅／⬜ 按鈕，點一下切換開關 |
 | `/add_interested 名稱`（沒指定是企業還是方向） | 出現「🏢 企業」「🧭 方向」按鈕讓你選 |
 | 加入關注企業 | 自動找這家公司的 Lever／Greenhouse／Ashby／Workable 職缺頁。找到時出現「➕ 加入監看」按鈕 |
+| 日報、官方職缺頁通知 | 每則訊息下方有這則裡的職缺編號。點編號展開這筆的操作（點的時候會跳出「職稱 — 公司」確認），操作完自動收起，編號旁留下標記（例如 `1✅`）。不會另外發新訊息 |
+| 　✅ 已投遞 | 記進 `/applied`（備註自動填「公司｜職稱」）；之後同一職缺再出現標「已投過」，下架也會通知。再點一次取消 |
+| 　🙈 不要 | 只做標記，留給之後的統計使用。再點一次取消 |
+| 　💡 關注公司 | 加進關注企業，並自動找官網職缺頁（同 `/add_interested`） |
+| 　🚫 排除公司 | 公司名加進排除字，之後不再推送；`/exclude del 公司` 可還原。排除字也會比對職稱，公司名太常見時要留意 |
 | 傳 `.md`／`.txt` 檔給 bot | 取代評分用的 profile（須為 UTF-8）。會清除評分快取，還沒推過的職缺用新規則重評；`/profile undo` 可還原 |
 
 ### 安全性
@@ -233,6 +238,79 @@ bash deploy/install.sh alice     # 服務名稱為 job-alert-bot-alice
 - `data/`（profile、初始設定、資料庫）和 `.env` 都在 `.gitignore` 裡，不會進 git。
 - 每次評分時，profile 和職缺內容會送到 Anthropic API。
 
+## Slack App 建立手冊（規劃中，尚未實作）
+
+> 目前只支援 Telegram。這一節是之後加上 Slack 時的建立步驟，先把 App 準備好，程式完成後填入 token 即可使用。Telegram 會保留，兩邊可以並用。
+
+### 規劃
+
+- **連線方式：Socket Mode。** bot 主動連出一條 WebSocket 到 Slack，不需要公開網址、HTTPS 憑證或開防火牆，跟 Telegram 的長輪詢一樣適合放在 OCI 上。
+- **操作方式：私訊 App。** 直接傳 `kw add custody`、`list` 這類文字，指令與 Telegram 共用同一套；日報同樣附職缺按鈕。
+- **與 Telegram 的差異：** Slack 可以用彈出式表單（例如更新投遞進度、填備註），長表格在電腦上比較好讀。
+
+### 1. 準備 workspace
+
+建議另外開一個**個人的免費 workspace**，不要裝在公司的 workspace：管理員看得到安裝的 App 和相關紀錄，有些公司裝 App 也要先經核准。免費方案只保留 90 天的訊息，職缺資料都在資料庫裡，不受影響。
+
+### 2. 建立 App
+
+1. 到 <https://api.slack.com/apps> →「Create New App」→「From a manifest」，選擇你的 workspace。
+2. 貼上以下 manifest（YAML）。名稱可以自己改：
+
+```yaml
+display_information:
+  name: Job Alert
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: job-alert
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - im:history
+      - im:read
+      - files:write
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.im
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
+```
+
+權限用途：`chat:write` 推送訊息；`im:history`、`im:read` 和 `message.im` 事件讀取你私訊給 App 的指令；`files:write` 上傳匯出的 CSV；`interactivity` 接收按鈕點擊。
+
+### 3. 取得兩個 token
+
+1. **App-Level Token（`xapp-` 開頭）**：App 設定頁「Basic Information」→「App-Level Tokens」→「Generate Token and Scopes」，名稱隨意，scope 選 `connections:write`。Socket Mode 連線用。
+2. **Bot Token（`xoxb-` 開頭）**：「Install App」→「Install to Workspace」→ 允許後，複製「Bot User OAuth Token」。
+
+### 4. 取得自己的 member ID
+
+在 Slack 點自己的頭像 →「Profile」→「⋮」→「Copy member ID」（`U` 開頭）。bot 只回應這個帳號，作用跟 `TG_CHAT_ID` 一樣。
+
+### 5. 填入 `.env`
+
+```bash
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_APP_TOKEN=xapp-...
+SLACK_USER_ID=U...
+```
+
+token 只放在伺服器的 `.env`，不要貼到聊天、issue 或 commit 裡。沒設定這三項時 Slack 功能不啟用，不影響 Telegram。（變數名稱為規劃，實作時以此為準。）
+
+### 6. 開始使用
+
+在 Slack 左側「Apps」找到 Job Alert，打開「Messages」分頁，傳 `help` 確認有回應。token 外洩時，到 App 設定頁重新產生（Bot Token 用「Install App」→「Reinstall」，App-Level Token 刪掉重建），再更新 `.env` 並重啟服務。
+
 ## 已知限制
 
 - **104 和 Cake 沒有公開 API**，用的是網站前端的介面，網站改版時可能失效。摘要最後會用 ⚠️ 標示。
@@ -250,7 +328,7 @@ bash deploy/install.sh alice     # 服務名稱為 job-alert-bot-alice
 | `personal-v1` | 通用化之前的最後版本。兩條線的標題、評分說明和預設值都寫死成原使用者的設定。 |
 | `generic-v1` | 通用化：附 profile 範本與範例、新增 `/label` 自訂兩條線的標題、預設值改為中性、可用不同名稱在同一台機器部署多個實例。 |
 | `generic-v2` | LinkedIn 遇到 429 時等待後重試，不再一次就放棄；搜尋仍被擋的查詢彙整成一行警告（被擋幾個、哪些地區、是否略過其餘查詢），不會被截斷。等補內文的職缺不會再被年齡篩選或過期悄悄丟掉；沒評到分的職缺也會排進待補。超過 7 天仍沒內文，或待補佇列已滿（80 筆）時，改列在摘要的「👀 只有標題、可能相關」區塊。 |
-| `main`（尚未打 tag） | 待補佇列裡的職缺不再因跨來源去重或這一輪沒有結果而悄悄消失：照常補內文、重評，到期列進 👀。`/help` 改成約 30 行的精簡版，新增 `/help_all` 完整版；清單型設定的 `del`／`list` 用法補進說明。 |
+| `main`（尚未打 tag） | 待補佇列裡的職缺不再因跨來源去重或這一輪沒有結果而悄悄消失：照常補內文、重評，到期列進 👀。`/help` 改成約 30 行的精簡版，新增 `/help_all` 完整版；清單型設定的 `del`／`list` 用法補進說明。日報職缺加編號與按鈕（✅ 已投遞、🙈 不要、💡 關注公司、🚫 排除公司）。 |
 
 ## 開發
 
