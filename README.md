@@ -243,15 +243,17 @@ bash deploy/install.sh alice     # 服務名稱為 job-alert-bot-alice
 - `data/`（profile、初始設定、資料庫）和 `.env` 都在 `.gitignore` 裡，不會進 git。
 - 每次評分時，profile 和職缺內容會送到 Anthropic API。
 
-## Slack App 建立手冊（規劃中，尚未實作）
+## Slack（選用）
 
-> 目前只支援 Telegram。這一節是之後加上 Slack 時的建立步驟，先把 App 準備好，程式完成後填入 token 即可使用。Telegram 會保留，兩邊可以並用。
+Slack 與 Telegram 可以並用，也可以只用其中一個。兩邊共用同一個資料庫與設定：日報、官方職缺頁通知、異常提醒會同時送到兩邊；在任一邊下指令或按按鈕，效果都一樣。
 
-### 規劃
+### 運作方式
 
 - **連線方式：Socket Mode。** bot 主動連出一條 WebSocket 到 Slack，不需要公開網址、HTTPS 憑證或開防火牆，跟 Telegram 的長輪詢一樣適合放在 OCI 上。
-- **操作方式：私訊 App。** 直接傳 `kw add custody`、`list` 這類文字，指令與 Telegram 共用同一套；日報同樣附職缺按鈕。
-- **與 Telegram 的差異：** Slack 可以用彈出式表單（例如更新投遞進度、填備註），長表格在電腦上比較好讀。
+- **下指令：私訊 App，不加斜線。** 例如 `kw main add custody`、`history custody`、`applied`。Slack 的輸入框會把 `/` 開頭當成 Slack 自己的指令，所以說明文字裡的指令在 Slack 會顯示成 `kw` 這樣的格式。
+- **按鈕：** 日報職缺按鈕、翻頁、投遞進度、`/low` 救回都和 Telegram 相同。Slack 沒有點擊提示，操作結果改用「只有你看得到」的暫時訊息顯示；單純展開某筆時不另外提示。
+- **加備註：** 投遞進度的「📝 加備註」在 Slack 會跳出輸入視窗，不用回覆訊息。
+- **與 Telegram 的差異：** 更新評分規則請用 `profile set` 換行後貼上內容；傳 `.md` 檔更新只支援 Telegram。`/sources` 等其他功能相同。
 
 ### 1. 準備 workspace
 
@@ -280,6 +282,7 @@ oauth_config:
       - im:history
       - im:read
       - files:write
+      - im:write
 settings:
   event_subscriptions:
     bot_events:
@@ -291,7 +294,9 @@ settings:
   token_rotation_enabled: false
 ```
 
-權限用途：`chat:write` 推送訊息；`im:history`、`im:read` 和 `message.im` 事件讀取你私訊給 App 的指令；`files:write` 上傳匯出的 CSV；`interactivity` 接收按鈕點擊。
+權限用途：`chat:write` 推送訊息；`im:history`、`im:read` 和 `message.im` 事件讀取你私訊給 App 的指令；`im:write` 開啟與你的私訊頻道（主動推送日報用）；`files:write` 上傳匯出的 CSV；`interactivity` 接收按鈕點擊與輸入視窗。
+
+已經用舊版 manifest 建好 App 的話：到 App 設定頁「OAuth & Permissions」→「Bot Token Scopes」加上 `im:write`，再到「Install App」按「Reinstall to Workspace」。
 
 ### 3. 取得兩個 token
 
@@ -310,11 +315,17 @@ SLACK_APP_TOKEN=xapp-...
 SLACK_USER_ID=U...
 ```
 
-token 只放在伺服器的 `.env`，不要貼到聊天、issue 或 commit 裡。沒設定這三項時 Slack 功能不啟用，不影響 Telegram。（變數名稱為規劃，實作時以此為準。）
+token 只放在伺服器的 `.env`，不要貼到聊天、issue 或 commit 裡。三項都設定才會啟用 Slack；沒設定時只用 Telegram。也可以只設定 Slack、不設定 `TG_BOT_TOKEN`。
+
+Slack 需要額外的套件 `slack_sdk`。從舊版更新的部署要重新安裝一次套件：
+
+```bash
+cd ~/job-alert-bot && git pull && .venv/bin/pip install -q -r requirements.txt && sudo systemctl restart job-alert-bot
+```
 
 ### 6. 開始使用
 
-在 Slack 左側「Apps」找到 Job Alert，打開「Messages」分頁，傳 `help` 確認有回應。token 外洩時，到 App 設定頁重新產生（Bot Token 用「Install App」→「Reinstall」，App-Level Token 刪掉重建），再更新 `.env` 並重啟服務。
+重啟服務後，`journalctl -u job-alert-bot` 會看到「Slack Socket Mode 已連線」。在 Slack 左側「Apps」找到 Job Alert，打開「Messages」分頁，傳 `help` 確認有回應。token 外洩時，到 App 設定頁重新產生（Bot Token 用「Install App」→「Reinstall」，App-Level Token 刪掉重建），再更新 `.env` 並重啟服務。
 
 ## 已知限制
 
@@ -334,6 +345,7 @@ token 只放在伺服器的 `.env`，不要貼到聊天、issue 或 commit 裡�
 | `generic-v1` | 通用化：附 profile 範本與範例、新增 `/label` 自訂兩條線的標題、預設值改為中性、可用不同名稱在同一台機器部署多個實例。 |
 | `generic-v2` | LinkedIn 遇到 429 時等待後重試，不再一次就放棄；搜尋仍被擋的查詢彙整成一行警告（被擋幾個、哪些地區、是否略過其餘查詢），不會被截斷。等補內文的職缺不會再被年齡篩選或過期悄悄丟掉；沒評到分的職缺也會排進待補。超過 7 天仍沒內文，或待補佇列已滿（80 筆）時，改列在摘要的「👀 只有標題、可能相關」區塊。 |
 | `generic-v3` | 待補佇列裡的職缺不再因跨來源去重或這一輪沒有結果而悄悄消失：照常補內文、重評，到期列進 👀。`/help` 改成約 30 行的精簡版，新增 `/help_all` 完整版；清單型設定的 `del`／`list` 用法補進說明。日報職缺加編號與按鈕（✅ 已投遞、🙈 不要、💡 關注公司、🚫 排除公司）。查詢分頁：`/history` 可搜內文，新增 `/low`（低分沒推送）、`/queue`（待補佇列）。`/applied` 改成投遞進度追蹤（狀態、備註）。新增 `/stats` 統計與 `/export` CSV 匯出。`/low` 可手動推送或補內文重評低分職缺。 |
+| `main`（尚未打 tag） | Slack 整合（Socket Mode）：私訊下指令、按鈕、輸入視窗加備註、CSV 上傳；推送同時送到 Telegram 與 Slack。新增相依套件 `slack_sdk`。 |
 
 ## 開發
 
