@@ -691,7 +691,7 @@ class BotTest(unittest.TestCase):
             self.assertEqual(rows[0][0]["text"], "▶1")
             self.assertEqual(len(rows), 4)
             tap(f"j:a:{jid}")  # 已投遞
-            self.assertEqual(db.list_applied(self.b.conn)[0][:1], ("https://example.com/kb1",))
+            self.assertIn("https://example.com/kb1", [r[0] for r in db.list_applied(self.b.conn)])
             self.assertEqual(msg["reply_markup"]["inline_keyboard"], [[
                 {"text": "1✅", "callback_data": f"j:o:1:{jid}"},
                 {"text": "2", "callback_data": f"j:o:2:{db.job_id(j2.uid)}"}]])
@@ -755,6 +755,58 @@ class BotTest(unittest.TestCase):
             db.kv_set(conn, pending.KEY, {})
             conn.execute("DELETE FROM scores WHERE uid='linkedin:q1'")
             conn.commit()
+
+    def test_applied_progress(self):
+        conn = self.b.conn
+        conn.execute("DELETE FROM applied")
+        conn.commit()
+        db.add_applied(conn, "https://a/1", "", "Acme｜Head of Custody")
+        db.add_applied(conn, "https://a/2", "", "Beta｜PM")
+        sent, calls = [], []
+        fake_send = lambda t, c=None, **k: sent.append((t, k.get("reply_markup"))) or {"message_id": 77}  # noqa: E731
+        fake_call = lambda method, **k: calls.append((method, k)) or {}  # noqa: E731
+        with mock.patch.object(self.bot_mod.telegram, "send", fake_send), \
+             mock.patch.object(self.bot_mod.telegram, "call", fake_call):
+            self.b.handle("42", "/applied")
+            text, kb = sent[-1]
+            self.assertIn("進行中 2 筆", text)
+            msg = {"chat": {"id": 42}, "message_id": 5, "reply_markup": kb}
+            tap = lambda data: self.b.handle_callback({"id": "x", "data": data, "message": msg})  # noqa: E731
+            aid = db.job_id("https://a/1")
+            opened = [b for b in kb["inline_keyboard"][0] if aid in b["callback_data"]][0]
+            tap(opened["callback_data"])
+            self.assertIn("Head of Custody", calls[-2][1]["text"])  # 提示
+            tap(f"ap:s:i:{aid}:a:0")  # 改成面試中
+            self.assertEqual(db.applied_by_aid(conn, aid)[4], "interview")
+            self.assertIn("🗣️ 1", calls[-1][1]["text"])
+            tap(f"ap:m::{aid}:a:0")  # 加備註：回覆 bot 的訊息
+            self.assertTrue(sent[-1][1]["force_reply"])
+            self.b.process_update({"message": {"chat": {"id": 42}, "text": "一面約週五",
+                                               "reply_to_message": {"message_id": 77}}})
+            self.assertTrue(db.applied_by_aid(conn, aid)[6].endswith("一面約週五"))
+            self.assertIn("已加入備註", sent[-1][0])
+            tap(f"ap:s:r:{aid}:a:0")  # 未錄取 → 從進行中消失
+            self.assertNotIn("Head of Custody", calls[-1][1]["text"])
+            self.assertIn("已結束 1", calls[-1][1]["text"])
+            self.b.handle("42", "/applied all")
+            self.assertIn("❌ <a", sent[-1][0])
+            tap(f"ap:d::{aid}:A:0")
+            self.assertEqual(calls[-1][1]["reply_markup"]["inline_keyboard"][-2][0]["text"], "⚠️ 確定刪除")
+            tap(f"ap:D::{aid}:A:0")
+            self.assertIsNone(db.applied_by_aid(conn, aid))
+        db.add_applied(conn, "https://a/2", "", "")  # 再記一次：保留名稱與進度
+        self.assertEqual(db.list_progress(conn)[0][2], "Beta｜PM")
+        conn.execute("DELETE FROM applied")
+        conn.commit()
+
+    def test_old_applied_table_migrated(self):
+        conn = db.connect()
+        conn.execute("DROP TABLE applied")
+        conn.execute("CREATE TABLE applied (url TEXT PRIMARY KEY, mkey TEXT, note TEXT, ts INTEGER NOT NULL)")
+        conn.execute("INSERT INTO applied VALUES('https://old', '', 'Old', 100)")
+        conn.commit()
+        conn = db.connect()
+        self.assertEqual(db.list_progress(conn)[0][1:], ("https://old", "Old", 100, "applied", 100, None))
 
     def test_add_interested(self):
         b = self.bot_mod

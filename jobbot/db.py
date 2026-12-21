@@ -6,7 +6,9 @@ import hashlib
 import json
 import sqlite3
 import time
+from datetime import datetime
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from . import config
 
@@ -21,7 +23,8 @@ CREATE TABLE IF NOT EXISTS ats_jobs (
     first_seen INTEGER, last_seen INTEGER, notified INTEGER DEFAULT 0, closed INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS applied (
-    url TEXT PRIMARY KEY, mkey TEXT, note TEXT, ts INTEGER NOT NULL
+    url TEXT PRIMARY KEY, mkey TEXT, note TEXT, ts INTEGER NOT NULL,
+    status TEXT DEFAULT 'applied', updated INTEGER, memo TEXT
 );
 CREATE TABLE IF NOT EXISTS history (
     uid TEXT PRIMARY KEY, ts INTEGER NOT NULL, line TEXT, source TEXT,
@@ -50,6 +53,12 @@ def connect() -> sqlite3.Connection:
         rows = conn.execute("SELECT uid FROM history").fetchall()
         conn.executemany("UPDATE history SET jid=? WHERE uid=?", [(job_id(u), u) for (u,) in rows])
     conn.execute("CREATE INDEX IF NOT EXISTS history_jid ON history(jid)")
+    acols = {r[1] for r in conn.execute("PRAGMA table_info(applied)")}
+    if "status" not in acols:  # 舊資料庫：已投遞補上進度欄位
+        conn.execute("ALTER TABLE applied ADD COLUMN status TEXT DEFAULT 'applied'")
+        conn.execute("ALTER TABLE applied ADD COLUMN updated INTEGER")
+        conn.execute("ALTER TABLE applied ADD COLUMN memo TEXT")
+        conn.execute("UPDATE applied SET status='applied', updated=ts")
     conn.commit()
     return conn
 
@@ -148,15 +157,53 @@ def put_score(conn, uid: str, score: float, reason: str, basis: str) -> None:
 
 # ---------- 已投遞 ----------
 def add_applied(conn, url: str, mkey: str = "", note: str = "") -> None:
+    """記錄已投遞；同一網址再記一次時只更新名稱，不動進度與備註。"""
+    now = int(time.time())
     conn.execute(
-        "INSERT OR REPLACE INTO applied(url, mkey, note, ts) VALUES(?,?,?,?)",
-        (url, mkey, note, int(time.time())),
+        "INSERT INTO applied(url, mkey, note, ts, status, updated) VALUES(?,?,?,?, 'applied', ?) "
+        "ON CONFLICT(url) DO UPDATE SET mkey=COALESCE(NULLIF(excluded.mkey, ''), mkey), "
+        "note=COALESCE(NULLIF(excluded.note, ''), note)",
+        (url, mkey, note, now, now),
     )
+    conn.commit()
+
+
+APPLIED_ACTIVE = ("applied", "interview", "offer")
+MEMO_MAX = 1000
+
+
+def list_progress(conn, active_only: bool = True) -> list[tuple]:
+    """投遞進度：[(aid, url, note, ts, status, updated, memo)]，最近更新的在前。"""
+    rows = conn.execute("SELECT url, note, ts, COALESCE(status, 'applied'), COALESCE(updated, ts), memo "
+                        "FROM applied ORDER BY COALESCE(updated, ts) DESC").fetchall()
+    return [(job_id(r[0]), *r) for r in rows if not active_only or r[3] in APPLIED_ACTIVE]
+
+
+def applied_by_aid(conn, aid: str):
+    for r in list_progress(conn, active_only=False):
+        if r[0] == aid:
+            return r
+    return None
+
+
+def set_progress(conn, url: str, status: str | None = None, memo_line: str | None = None) -> None:
+    """更新投遞進度；memo_line 會加上日期接在備註後面（太長時捨棄最舊的）。"""
+    now = int(time.time())
+    if status:
+        conn.execute("UPDATE applied SET status=?, updated=? WHERE url=?", (status, now, url))
+    if memo_line:
+        old = (conn.execute("SELECT memo FROM applied WHERE url=?", (url,)).fetchone() or [None])[0] or ""
+        day = datetime.now(ZoneInfo(config.TZ_NAME)).strftime("%m/%d")
+        memo = f"{old}\n{day} {memo_line}".strip()
+        while len(memo) > MEMO_MAX and "\n" in memo:
+            memo = memo.split("\n", 1)[1]
+        conn.execute("UPDATE applied SET memo=?, updated=? WHERE url=?", (memo[-MEMO_MAX:], now, url))
     conn.commit()
 
 
 def del_applied(conn, url: str) -> int:
     n = conn.execute("DELETE FROM applied WHERE url=?", (url,)).rowcount
+    conn.execute("UPDATE history SET status=NULL WHERE url=? AND status='applied'", (url,))
     conn.commit()
     return n
 

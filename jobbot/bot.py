@@ -41,7 +41,7 @@ HELP = """<b>📖 指令說明</b>
 /check 立即檢查
 
 <b>💡 關注</b>　<code>/add_interested Acme</code>　/interested
-<b>📋 紀錄</b>　<code>/applied 網址 備註</code>
+<b>📮 投遞進度</b>　/applied　<code>/applied 網址 備註</code>
 <b>🔎 查詢</b>　/history 推送紀錄　/low 低分　/queue 待補
 <code>/history custody</code>（也搜內文）
 <b>🔘 日報按鈕</b>　點職缺編號 → ✅已投 🙈不要 💡關注 🚫排除
@@ -102,7 +102,8 @@ LinkedIn 支援 AND／OR／引號
 
 <b>📋 紀錄</b>
 <code>/applied 職缺網址 備註</code> — 記錄已投遞
-/applied — 列出
+/applied — 投遞進度（進行中）；點編號改狀態 📨已投遞 🗣️面試中 🎉Offer ❌未錄取 🚪放棄、加備註、刪除
+<code>/applied all</code> — 含已結束的全部紀錄
 <code>/applied del 職缺網址</code>
 
 <b>🔎 查詢</b>（每頁 8 筆，下方按鈕翻頁）
@@ -142,7 +143,7 @@ COMMANDS = [
     ("salary", "年薪門檻"), ("level", "備案線職級字 add/del/list"), ("exclude", "排除字 add/del/list"), ("conflict", "衝突標註 add/del/list"),
     ("score", "評分門檻"), ("label", "兩條線的標題"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
     ("add_interested", "新增關注企業／方向"), ("interested", "關注清單：查看／刪除"),
-    ("applied", "已投遞紀錄"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("low", "低分沒推送的職缺"), ("queue", "待補佇列"), ("sources", "開關來源"), ("time", "每日推送時間"),
+    ("applied", "投遞進度：狀態／備註"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("low", "低分沒推送的職缺"), ("queue", "待補佇列"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"), ("help_all", "完整指令說明"),
 ]
 
@@ -194,6 +195,10 @@ def money_text(v: int) -> str:
 
 PROFILE_MAX_BYTES = 50 * 1024
 PAGE_SIZE = 8  # 查詢結果每頁幾筆
+# 投遞進度：代碼 → (狀態, 圖示, 名稱)
+PROGRESS = {"a": ("applied", "📨", "已投遞"), "i": ("interview", "🗣️", "面試中"), "o": ("offer", "🎉", "Offer"),
+            "r": ("rejected", "❌", "未錄取"), "w": ("withdrawn", "🚪", "放棄")}
+STATUS_INFO = {st: (code, icon, name) for code, (st, icon, name) in PROGRESS.items()}
 
 
 def _line_tag(line: str) -> str:
@@ -350,12 +355,6 @@ class Bot:
 
     def cmd_applied(self, arg: str) -> str:
         sub, _, rest = arg.partition(" ")
-        if sub in ("", "list"):
-            rows = db.list_applied(self.conn)[:30]
-            if not rows:
-                return "還沒有已投遞紀錄。用法：/applied 職缺網址 [備註]"
-            return "<b>已投遞</b>\n" + "\n".join(
-                f"• {datetime.fromtimestamp(ts).strftime('%m/%d')} {esc(note or url)}" for url, _k, note, ts in rows)
         if sub in ("del", "rm"):
             n = db.del_applied(self.conn, rest.strip())
             return "已刪除" if n else "找不到這筆紀錄"
@@ -370,7 +369,6 @@ class Bot:
         db.add_applied(self.conn, url, mkey, rest.strip())
         return "已記錄。之後這個職缺再出現會標「已投過」，下架時也會通知你。"
 
-    # ---------- 推送紀錄 ----------
     # ---------- 關注企業／方向 ----------
     def interests_text(self) -> str:
         it = self.s["interests"]
@@ -452,6 +450,8 @@ class Bot:
 
     def page_view(self, kind: str, query: str, page: int, qkey: str) -> tuple[str, dict | None]:
         """kind：h 推送紀錄、l 低分沒推送、q 待補佇列。回傳 (訊息, 按鈕)。"""
+        if kind in ("a", "A"):
+            return self.applied_view(kind, page)
         off = page * PAGE_SIZE
         refs, lines, marks = [], [], {}
         qtext = f"：「{esc(query)}」" if query else ""
@@ -509,6 +509,122 @@ class Bot:
             kb["inline_keyboard"].append(nav)
         return head + "\n\n" + "\n".join(lines), (kb if kb["inline_keyboard"] else None)
 
+    def _ago(self, ts) -> str:
+        days = int((time.time() - ts) // 86400)
+        return "今天更新" if days <= 0 else f"{days} 天前更新"
+
+    def applied_view(self, kind: str, page: int, open_aid: str | None = None,
+                     confirm: bool = False) -> tuple[str, dict | None]:
+        """投遞進度：a 進行中、A 全部。點編號展開：改狀態、加備註、刪除。"""
+        everything = db.list_progress(self.conn, active_only=False)
+        rows = [r for r in everything if kind == "A" or r[4] in db.APPLIED_ACTIVE]
+        count = {st: sum(r[4] == st for r in everything) for st in STATUS_INFO}
+        closed = count["rejected"] + count["withdrawn"]
+        if not rows:
+            if everything:
+                return f"沒有進行中的投遞（已結束 {closed} 筆）。看全部：/applied all", None
+            return "還沒有投遞紀錄。在日報職缺按「✅ 已投遞」，或用 /applied 職缺網址 [備註]", None
+        pages = (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE
+        page = min(page, pages - 1)
+        stats = " · ".join(f"{STATUS_INFO[st][1]} {count[st]}" for st in db.APPLIED_ACTIVE)
+        head = (f"<b>📮 投遞進度</b>（{'全部' if kind == 'A' else '進行中'} {len(rows)} 筆"
+                + (f"，第 {page + 1}／{pages} 頁" if pages > 1 else "") + f"）\n{stats}｜已結束 {closed}")
+        if kind == "a" and closed:
+            head += "（/applied all 看全部）"
+        lines, grid = [], []
+        for i, (aid, url, note, ts, st, upd, memo) in enumerate(rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE],
+                                                               page * PAGE_SIZE + 1):
+            _c, icon, name = STATUS_INFO.get(st, ("a", "📨", "已投遞"))
+            last = (memo or "").strip().split("\n")[-1]
+            lines.append(f'{i}. {icon} <a href="{esc(url)}">{esc((note or url)[:90])}</a>\n'
+                         f"　　{name} · 投遞 {self._date(ts)} · {self._ago(upd)}"
+                         + (f"\n　　📝 {esc(last[:90])}" if last else ""))
+            grid.append({"text": f"▶{i}" if aid == open_aid else f"{i}{icon}",
+                         "callback_data": f"ap:o:{i}:{aid}:{kind}:{page}"})
+        kb = [grid[j:j + summary.KB_COLS] for j in range(0, len(grid), summary.KB_COLS)]
+        row = db.applied_by_aid(self.conn, open_aid) if open_aid else None
+        if row:
+            cb = lambda act, arg="": f"ap:{act}:{arg}:{open_aid}:{kind}:{page}"  # noqa: E731
+            btn = lambda code: {"text": ("✓" if PROGRESS[code][0] == row[4] else "") + PROGRESS[code][1] + PROGRESS[code][2],  # noqa: E731
+                                "callback_data": cb("s", code)}
+            kb.append([btn("a"), btn("i"), btn("o")])
+            kb.append([btn("r"), btn("w")])
+            if confirm:
+                kb.append([{"text": "⚠️ 確定刪除", "callback_data": cb("D")}, {"text": "取消", "callback_data": cb("o")}])
+            else:
+                kb.append([{"text": "📝 加備註", "callback_data": cb("m")}, {"text": "🗑 刪除", "callback_data": cb("d")}])
+            kb.append([{"text": "✖ 收起", "callback_data": cb("c")}])
+        nav = []
+        if page > 0:
+            nav.append({"text": "◀ 上一頁", "callback_data": f"pg:{kind}:{page - 1}:"})
+        if page + 1 < pages:
+            nav.append({"text": "下一頁 ▶", "callback_data": f"pg:{kind}:{page + 1}:"})
+        if nav:
+            kb.append(nav)
+        return head + "\n\n" + "\n".join(lines), {"inline_keyboard": kb}
+
+    def applied_action(self, cq: dict, val: str):
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        act, arg, aid, kind, page = (val.split(":") + [""] * 5)[:5]
+        kind = kind if kind in ("a", "A") else "a"
+        page = int(page) if page.isdigit() else 0
+        row = db.applied_by_aid(self.conn, aid)
+        toast, open_aid, confirm = "", None, False
+        if not row:
+            toast = "找不到這筆投遞紀錄（可能已刪除）"
+        else:
+            _aid, url, note, _ts, st, _upd, memo = row
+            label = note or url
+            if act == "o":
+                open_aid = aid
+                toast = label + (f"\n📝 {memo}" if memo else "")
+            elif act == "s" and arg in PROGRESS:
+                new = PROGRESS[arg][0]
+                db.set_progress(self.conn, url, status=new)
+                toast = f"{PROGRESS[arg][1]} 已改為「{PROGRESS[arg][2]}」"
+                if kind == "a" and new not in db.APPLIED_ACTIVE:
+                    toast += "，已移到 /applied all"
+            elif act == "m":
+                open_aid = aid
+                sent = telegram.send(f"請<b>回覆這則訊息</b>輸入「{esc(label[:60])}」的備註（會自動加上日期）", chat_id,
+                                     reply_markup={"force_reply": True, "input_field_placeholder": "例如：一面約 12/27"})
+                wait = db.kv_get(self.conn, "memo_wait", {}) or {}
+                wait = dict(list(wait.items())[-20:])
+                wait[str((sent or {}).get("message_id"))] = url
+                db.kv_set(self.conn, "memo_wait", wait)
+                toast = "請在下方回覆備註"
+            elif act == "d":
+                open_aid, confirm = aid, True
+            elif act == "D":
+                db.del_applied(self.conn, url)
+                toast = "🗑 已刪除"
+        telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text=toast[:200])
+        text, kb = self.applied_view(kind, page, open_aid, confirm)
+        try:
+            telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"], text=text,
+                          parse_mode="HTML", disable_web_page_preview=True,
+                          reply_markup=kb or {"inline_keyboard": []})
+        except RuntimeError:
+            pass
+        return None
+
+    def handle_memo_reply(self, chat_id, msg: dict) -> bool:
+        """使用者回覆「輸入備註」那則訊息時，把內容存成投遞備註。"""
+        reply_to = msg.get("reply_to_message") or {}
+        wait = db.kv_get(self.conn, "memo_wait", {}) or {}
+        url = wait.pop(str(reply_to.get("message_id")), None)
+        text = (msg.get("text") or "").strip()
+        if not url or not text or text.startswith("/"):
+            return False
+        db.kv_set(self.conn, "memo_wait", wait)
+        if not db.applied_by_aid(self.conn, db.job_id(url)):
+            telegram.send("這筆投遞紀錄已不存在。", chat_id)
+            return True
+        db.set_progress(self.conn, url, memo_line=text[:300])
+        telegram.send(f"📝 已加入備註：{esc(text[:300])}\n/applied 查看投遞進度", chat_id)
+        return True
+
     def cmd_page(self, chat_id, kind: str, query: str):
         qkey = ""
         if query:  # 查詢字串存起來，按鈕只帶短代號（按鈕資料上限 64 bytes）
@@ -525,7 +641,7 @@ class Bot:
         telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
         kind, page, qkey = (val.split(":") + ["", "", ""])[:3]
         query = (db.kv_get(self.conn, "page_query", {}) or {}).get(qkey, "") if qkey else ""
-        if kind not in ("h", "l", "q") or not page.isdigit() or (qkey and not query):
+        if kind not in ("h", "l", "q", "a", "A") or not page.isdigit() or (qkey and not query):
             return telegram.send("這個按鈕已失效，請重新查詢", msg.get("chat", {}).get("id"))
         text, kb = self.page_view(kind, query, int(page), qkey)
         try:
@@ -622,6 +738,8 @@ class Bot:
         if cmd == "watch":
             return reply(self.cmd_watch(arg))
         if cmd == "applied":
+            if arg.lower() in ("", "list", "all"):
+                return self.cmd_page(chat_id, "A" if arg.lower() == "all" else "a", "")
             return reply(self.cmd_applied(arg))
         if cmd == "profile":
             return self.cmd_profile(chat_id, arg)
@@ -766,6 +884,8 @@ class Bot:
             return self.job_action(cq, val)
         if kind == "pg":
             return self.page_turn(cq, val)
+        if kind == "ap":
+            return self.applied_action(cq, val)
         if kind == "int":
             telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
             which, _, key = val.partition(":")
@@ -859,6 +979,9 @@ class Bot:
         text = msg.get("text") or ""
         doc = msg.get("document")
         chat_id = str(msg.get("chat", {}).get("id", ""))
+        if (chat_id and chat_id == config.TG_CHAT_ID and msg.get("reply_to_message")
+                and self.handle_memo_reply(chat_id, msg)):
+            return
         if not chat_id or not (text.startswith("/") or doc):
             return
         if not config.TG_CHAT_ID:
