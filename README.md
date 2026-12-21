@@ -345,7 +345,7 @@ cd ~/job-alert-bot && git pull && .venv/bin/pip install -q -r requirements.txt &
 | `generic-v1` | 通用化：附 profile 範本與範例、新增 `/label` 自訂兩條線的標題、預設值改為中性、可用不同名稱在同一台機器部署多個實例。 |
 | `generic-v2` | LinkedIn 遇到 429 時等待後重試，不再一次就放棄；搜尋仍被擋的查詢彙整成一行警告（被擋幾個、哪些地區、是否略過其餘查詢），不會被截斷。等補內文的職缺不會再被年齡篩選或過期悄悄丟掉；沒評到分的職缺也會排進待補。超過 7 天仍沒內文，或待補佇列已滿（80 筆）時，改列在摘要的「👀 只有標題、可能相關」區塊。 |
 | `generic-v3` | 待補佇列裡的職缺不再因跨來源去重或這一輪沒有結果而悄悄消失：照常補內文、重評，到期列進 👀。`/help` 改成約 30 行的精簡版，新增 `/help_all` 完整版；清單型設定的 `del`／`list` 用法補進說明。日報職缺加編號與按鈕（✅ 已投遞、🙈 不要、💡 關注公司、🚫 排除公司）。查詢分頁：`/history` 可搜內文，新增 `/low`（低分沒推送）、`/queue`（待補佇列）。`/applied` 改成投遞進度追蹤（狀態、備註）。新增 `/stats` 統計與 `/export` CSV 匯出。`/low` 可手動推送或補內文重評低分職缺。 |
-| `main`（尚未打 tag） | Slack 整合（Socket Mode）：私訊下指令、按鈕、輸入視窗加備註、CSV 上傳；推送同時送到 Telegram 與 Slack。新增相依套件 `slack_sdk`。 |
+| `generic-v4-slack` | Slack 整合（Socket Mode）：私訊下指令、按鈕、輸入視窗加備註、CSV 上傳；推送同時送到 Telegram 與 Slack。新增相依套件 `slack_sdk`。 |
 
 ## 開發
 
