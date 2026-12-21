@@ -834,6 +834,37 @@ class BotTest(unittest.TestCase):
         db.add_history(self.b.conn, [j1])  # 再推送一次：狀態保留
         self.assertEqual(db.statuses(self.b.conn, [jid]), {jid: "interest"})
 
+    def test_top(self):
+        conn = self.b.conn
+        conn.execute("DELETE FROM history")
+        db.add_history(conn, [job(source_id=f"tp{i}", title=f"Top Role {i}", company=f"Co{i}", line="main",
+                                  score=s) for i, s in enumerate([6.5, 9.2, 7.5, 7.0, 8.1, 7.4] + [7.8] * 6)])
+        self.addCleanup(lambda: (conn.execute("DELETE FROM history"), conn.commit()))
+        sent, calls = [], []
+        fake_send = lambda t, c=None, **k: sent.append((t, k.get("reply_markup")))  # noqa: E731
+        fake_call = lambda method, **k: calls.append((method, k)) or {}  # noqa: E731
+        with mock.patch.object(self.bot_mod.telegram, "send", fake_send), \
+             mock.patch.object(self.bot_mod.telegram, "call", fake_call):
+            self.b.handle("42", "/top 7.5")
+            text, kb = sent[-1]
+            self.assertIn("7.5 分以上", text)
+            self.assertIn("共 9 筆（第 1／2 頁）", text)
+            self.assertLess(text.index("Top Role 1"), text.index("Top Role 4"))  # 9.2 在 8.1 前
+            self.assertNotIn("Top Role 3", text)  # 7.0 不列
+            self.assertNotIn("Top Role 5", text)  # 7.4 不列
+            nav = kb["inline_keyboard"][-1]
+            msg = {"chat": {"id": 42}, "message_id": 3, "reply_markup": kb}
+            self.b.handle_callback({"id": "1", "data": nav[0]["callback_data"], "message": msg})
+            self.assertIn("Top Role 2", calls[-1][1]["text"])  # 7.5 在最後一頁
+            self.b.handle("42", "/top 7")
+            self.assertIn("共 11 筆", sent[-1][0])  # 6.5 不列
+            self.b.handle("42", "/top 9.5")
+            self.assertIn("沒有 9.5 分以上", sent[-1][0])
+            self.b.handle("42", "/top abc")
+            self.assertIn("用法", sent[-1][0])
+            self.b.handle("42", "/top")
+            self.assertIn("分以上", sent[-1][0])
+
     def test_paged_queries(self):
         from jobbot import pending
         conn = self.b.conn

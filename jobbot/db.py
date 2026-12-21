@@ -281,6 +281,15 @@ def search_history(conn, query: str = "", offset: int = 0, limit: int = 20) -> t
                  ("title", "company", "location", "description"), query, offset, limit)
 
 
+def top_history(conn, min_score: float, offset: int = 0, limit: int = 20) -> tuple[int, list[tuple]]:
+    """推送紀錄中分數 ≥ min_score 的職缺，分數高到低（同分新的在前）。每列同 search_history"""
+    total = conn.execute("SELECT COUNT(*) FROM history WHERE score >= ?", (min_score,)).fetchone()[0]
+    rows = conn.execute("SELECT ts, line, title, company, location, url, score, jid, status FROM history "
+                        "WHERE score >= ? ORDER BY score DESC, ts DESC LIMIT ? OFFSET ?",
+                        (min_score, limit, offset)).fetchall()
+    return total, rows
+
+
 def search_low(conn, query: str = "", offset: int = 0, limit: int = 20) -> tuple[int, list[tuple]]:
     """低分沒推送的職缺：搜尋職稱、公司、地點、評分理由。
     每列 (ts, line, title, company, location, url, score, reason, uid)"""

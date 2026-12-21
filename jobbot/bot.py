@@ -47,7 +47,8 @@ HELP = """<b>📖 指令說明</b>
 
 <b>💡 關注</b>　<code>/add_interested Acme</code>　/interested
 <b>📮 投遞進度</b>　/applied　<code>/applied 網址 備註</code>
-<b>🔎 查詢</b>　/history 推送紀錄　/low 低分　/queue 待補
+<b>🔎 查詢</b>　/history 推送紀錄　/top 高分排行　/low 低分　/queue 待補
+<code>/top 7.5</code> — 7.5 分以上，分數高到低
 <b>📊 統計</b>　/stats　<code>/stats 90</code>　/export 匯出 CSV
 <code>/history custody</code>（也搜內文）
 <b>🔘 日報按鈕</b>　點職缺編號 → ✅已投 🙈不要 💡關注 🚫排除
@@ -115,6 +116,8 @@ LinkedIn 支援 AND／OR／引號
 <b>🔎 查詢</b>（每頁 8 筆，下方按鈕翻頁）
 /history — 推送紀錄（保留一年）；推送過的職缺也有編號按鈕
 <code>/history custody</code> — 搜尋職稱／公司／地點／內文（/search 同）
+/top — 推送過的職缺依分數高到低排列（預設用目前評分門檻）
+<code>/top 7.5</code> — 只列 7.5 分以上
 /low — 低分沒推送的職缺，含評分理由；點編號可 📤 手動推送，LinkedIn 職缺可 🔄 補內文重評
 <code>/low custody</code> — 搜尋
 /queue — 待補佇列：只有標題、等補內文或重評的職缺
@@ -157,7 +160,7 @@ COMMANDS = [
     ("salary", "年薪門檻"), ("level", "備案線職級字 add/del/list"), ("exclude", "排除字 add/del/list"), ("conflict", "衝突標註 add/del/list"),
     ("score", "評分門檻"), ("label", "兩條線的標題"), ("watch", "官方職缺頁"), ("check", "立即檢查官方職缺頁"),
     ("add_interested", "新增關注企業／方向"), ("interested", "關注清單：查看／刪除"),
-    ("applied", "投遞進度：狀態／備註"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("low", "低分沒推送的職缺"), ("queue", "待補佇列"), ("stats", "統計"), ("export", "匯出 CSV"), ("sources", "開關來源"), ("time", "每日推送時間"),
+    ("applied", "投遞進度：狀態／備註"), ("profile", "評分規則：查看／更新"), ("history", "推送紀錄：最近／搜尋"), ("top", "高分排行：/top 7.5"), ("low", "低分沒推送的職缺"), ("queue", "待補佇列"), ("stats", "統計"), ("export", "匯出 CSV"), ("sources", "開關來源"), ("time", "每日推送時間"),
     ("max", "每次最多幾筆"), ("now", "立即產生日報"), ("help", "說明"), ("help_all", "完整指令說明"),
 ]
 
@@ -466,15 +469,22 @@ class Bot:
 
     def page_view(self, kind: str, query: str, page: int, qkey: str,
                   open_id: str | None = None) -> tuple[str, dict | None]:
-        """kind：h 推送紀錄、l 低分沒推送、q 待補佇列。回傳 (訊息, 按鈕)。"""
+        """kind：h 推送紀錄、t 高分排行、l 低分沒推送、q 待補佇列。回傳 (訊息, 按鈕)。"""
         if kind in ("a", "A"):
             return self.applied_view(kind, page)
         off = page * PAGE_SIZE
         refs, lines, marks = [], [], {}
         qtext = f"：「{esc(query)}」" if query else ""
-        if kind == "h":
-            total, rows = db.search_history(self.conn, query, off, PAGE_SIZE)
-            title, empty = f"<b>📋 推送紀錄</b>{qtext}", "推送紀錄"
+        if kind in ("h", "t"):
+            if kind == "t":
+                total, rows = db.top_history(self.conn, float(query), off, PAGE_SIZE)
+                title = f"<b>🏆 高分職缺</b>：{esc(query)} 分以上，分數高到低"
+                if not total:
+                    return f"推送紀錄裡沒有 {esc(query)} 分以上的職缺。", None
+            else:
+                total, rows = db.search_history(self.conn, query, off, PAGE_SIZE)
+                title = f"<b>📋 推送紀錄</b>{qtext}"
+            empty = "推送紀錄"
             for i, (ts, line, t, co, loc, url, sc, jid, st) in enumerate(rows, off + 1):
                 mark = summary.MARKS.get(st, "")
                 lines.append(f"{i}. {self._date(ts)} {_line_tag(line)}{_score(sc)}{mark} "
@@ -770,11 +780,20 @@ class Bot:
         text, kb = self.page_view(kind, query, 0, qkey)
         return chat.send(text, reply_markup=kb)
 
+    def cmd_top(self, chat, arg: str):
+        """/top 7：推送紀錄中 7 分以上，依分數排列；不帶數字用目前的評分門檻"""
+        try:
+            v = float(arg) if arg else float(self.s.get("score_min") or 7)
+            assert 0 <= v <= 10
+        except (ValueError, AssertionError):
+            return chat.send("用法：/top 7（列出 7 分以上，0–10，可用小數如 7.5）")
+        return self.cmd_page(chat, "t", f"{v:g}")
+
     def page_turn(self, click, val: str):
         click.answer()
         kind, page, qkey = (val.split(":") + ["", "", ""])[:3]
         query = (db.kv_get(self.conn, "page_query", {}) or {}).get(qkey, "") if qkey else ""
-        if kind not in ("h", "l", "q", "a", "A") or not page.isdigit() or (qkey and not query):
+        if kind not in ("h", "t", "l", "q", "a", "A") or not page.isdigit() or (qkey and not query):
             return click.chat.send("這個按鈕已失效，請重新查詢")
         text, kb = self.page_view(kind, query, int(page), qkey)
         click.edit(text, kb)
@@ -876,6 +895,8 @@ class Bot:
             return self.cmd_profile(chat, arg)
         if cmd in ("history", "search"):
             return self.cmd_page(chat, "h", arg)
+        if cmd == "top":
+            return self.cmd_top(chat, arg)
         if cmd == "stats":
             return self.cmd_stats(chat, arg)
         if cmd == "export":
