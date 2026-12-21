@@ -283,6 +283,27 @@ def search_history(conn, query: str = "", offset: int = 0, limit: int = 20) -> t
 
 def search_low(conn, query: str = "", offset: int = 0, limit: int = 20) -> tuple[int, list[tuple]]:
     """低分沒推送的職缺：搜尋職稱、公司、地點、評分理由。
-    每列 (ts, line, title, company, location, url, score, reason)"""
-    return _page(conn, "low_jobs", "ts, line, title, company, location, url, score, reason",
+    每列 (ts, line, title, company, location, url, score, reason, uid)"""
+    return _page(conn, "low_jobs", "ts, line, title, company, location, url, score, reason, uid",
                  ("title", "company", "location", "reason"), query, offset, limit)
+
+
+LOW_COLS = "uid, ts, line, source, title, company, location, url, score, reason"
+
+
+def low_by_lid(conn, lid: str):
+    """依短代號找低分職缺：(uid, ts, line, source, title, company, location, url, score, reason)"""
+    for (uid,) in conn.execute("SELECT uid FROM low_jobs"):
+        if job_id(uid) == lid:
+            return conn.execute(f"SELECT {LOW_COLS} FROM low_jobs WHERE uid=?", (uid,)).fetchone()
+    return None
+
+
+def del_low(conn, uid: str) -> None:
+    conn.execute("DELETE FROM low_jobs WHERE uid=?", (uid,))
+    conn.commit()
+
+
+def update_low_score(conn, uid: str, score: float, reason: str) -> None:
+    conn.execute("UPDATE low_jobs SET score=?, reason=? WHERE uid=?", (score, reason, uid))
+    conn.commit()

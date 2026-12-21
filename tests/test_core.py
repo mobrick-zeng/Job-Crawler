@@ -856,6 +856,60 @@ class BotTest(unittest.TestCase):
             self.b.handle("42", "/export nope")
             self.assertIn("用法", sent[-1])
 
+    def test_low_rescue(self):
+        conn = self.b.conn
+        conn.execute("DELETE FROM low_jobs")
+        conn.commit()
+        db.add_low(conn, [job(source_id="lr1", title="Ops Lead", company="Lowco", score=5.5),
+                          job(source="linkedin", source_id="999", title="Custody PM", company="Li", score=6.0)])
+        sent, calls = [], []
+        fake_send = lambda t, c=None, **k: sent.append((t, k.get("reply_markup"))) or {}  # noqa: E731
+        fake_call = lambda method, **k: calls.append((method, k)) or {}  # noqa: E731
+        with mock.patch.object(self.bot_mod.telegram, "send", fake_send), \
+             mock.patch.object(self.bot_mod.telegram, "call", fake_call), \
+             mock.patch.object(self.bot_mod.scoring, "enabled", lambda: True):
+            self.b.handle("42", "/low")
+            text, kb = sent[-1]
+            msg = {"chat": {"id": 42}, "message_id": 8, "reply_markup": kb}
+            tap = lambda d: self.b.handle_callback({"id": "x", "data": d, "message": msg})  # noqa: E731
+            btns = {b["callback_data"].split(":")[3]: b["callback_data"] for row in kb["inline_keyboard"] for b in row}
+            li, plain = db.job_id("linkedin:999"), db.job_id("104:lr1")
+            tap(btns[plain])  # 展開非 LinkedIn：只有推送
+            texts = [b["text"] for row in calls[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+            self.assertIn("📤 推送", texts)
+            self.assertNotIn("🔄 補內文重評", texts)
+            tap(btns[li])
+            texts = [b["text"] for row in calls[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+            self.assertIn("🔄 補內文重評", texts)
+            tap(f"lo:p::{plain}:0:")  # 推送
+            self.assertIn("手動推送", sent[-1][0])
+            self.assertIn("Ops Lead", sent[-1][0])
+            self.assertEqual(sent[-1][1]["inline_keyboard"][0][0]["callback_data"], f"j:o:1:{plain}")
+            self.assertIsNone(db.low_by_lid(conn, plain))
+            self.assertEqual(db.history_job(conn, plain)[1], "Ops Lead")
+            self.assertNotIn("Ops Lead", calls[-1][1]["text"])  # 清單重新整理
+
+            def fake_enrich(jobs, limit=None):
+                jobs[0].description = "full description"
+                return 1, ""
+
+            def fake_score(jobs, c):
+                jobs[0].score, jobs[0].reason, jobs[0].basis = 7.4, "內文符合", "內文"
+                return 1, ""
+
+            with mock.patch.object(self.bot_mod.linkedin_detail, "enrich", fake_enrich), \
+                 mock.patch.object(self.bot_mod.scoring, "score_jobs", fake_score):
+                self.b.rescore_low("linkedin:999", 42)  # 直接跑背景工作的內容
+            self.assertIn("6.0 → 7.4（達到門檻", sent[-1][0])
+            self.assertEqual(db.low_by_lid(conn, li)[8], 7.4)
+            with mock.patch.object(self.bot_mod.linkedin_detail, "enrich", lambda jobs, limit=None: (0, "429")):
+                self.b.rescore_low("linkedin:999", 42)
+            self.assertIn("抓不到 LinkedIn 內文", sent[-1][0])
+            res = {"chat": {"id": 42}, "message_id": 9}
+            self.b.handle_callback({"id": "y", "data": f"lo:p::{li}::", "message": res})  # 結果訊息上的推送
+            self.assertIn("Custody PM", sent[-1][0])
+            self.assertEqual(calls[-1][0], "editMessageReplyMarkup")
+
     def test_add_interested(self):
         b = self.bot_mod
         with mock.patch.object(b, "find_board", return_value=("greenhouse", "acme", 5)), \

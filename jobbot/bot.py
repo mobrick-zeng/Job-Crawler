@@ -9,12 +9,15 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import config, db, pending, process, scoring, stats, summary, telegram
 from .sources import LABELS, SOURCES
+from .models import Job
+from .sources import linkedin_detail
 from .sources.ats import LABELS as ATS_LABELS, fetch_board, find_board, parse_watch_arg
 from .telegram import esc
 
@@ -110,7 +113,7 @@ LinkedIn 支援 AND／OR／引號
 <b>🔎 查詢</b>（每頁 8 筆，下方按鈕翻頁）
 /history — 推送紀錄（保留一年）；推送過的職缺也有編號按鈕
 <code>/history custody</code> — 搜尋職稱／公司／地點／內文（/search 同）
-/low — 低分沒推送的職缺，含評分理由
+/low — 低分沒推送的職缺，含評分理由；點編號可 📤 手動推送，LinkedIn 職缺可 🔄 補內文重評
 <code>/low custody</code> — 搜尋
 /queue — 待補佇列：只有標題、等補內文或重評的職缺
 
@@ -230,6 +233,7 @@ class Bot:
         self.offset = db.kv_get(self.conn, "tg_offset", 0) or 0
         self.proc: subprocess.Popen | None = None
         self.tz = ZoneInfo(config.TZ_NAME)
+        self.rescoring: set[str] = set()
 
     @property
     def s(self) -> dict:
@@ -371,7 +375,6 @@ class Bot:
         mkey = ""
         row = self.conn.execute("SELECT company, title FROM ats_jobs WHERE url=?", (url,)).fetchone()
         if row:
-            from .models import Job
             mkey = process.merge_key(Job("x", "x", row[1], row[0], url))
         db.add_applied(self.conn, url, mkey, rest.strip())
         return "已記錄。之後這個職缺再出現會標「已投過」，下架時也會通知你。"
@@ -455,7 +458,8 @@ class Bot:
     def _date(self, ts) -> str:
         return datetime.fromtimestamp(ts, self.tz).strftime("%m/%d")
 
-    def page_view(self, kind: str, query: str, page: int, qkey: str) -> tuple[str, dict | None]:
+    def page_view(self, kind: str, query: str, page: int, qkey: str,
+                  open_id: str | None = None) -> tuple[str, dict | None]:
         """kind：h 推送紀錄、l 低分沒推送、q 待補佇列。回傳 (訊息, 按鈕)。"""
         if kind in ("a", "A"):
             return self.applied_view(kind, page)
@@ -475,10 +479,16 @@ class Bot:
         elif kind == "l":
             total, rows = db.search_low(self.conn, query, off, PAGE_SIZE)
             title, empty = f"<b>📉 低分沒推送</b>{qtext}", "低分職缺紀錄"
-            for i, (ts, line, t, co, loc, url, sc, reason) in enumerate(rows, off + 1):
+            low_btns, open_row = [], None
+            for i, (ts, line, t, co, loc, url, sc, reason, uid) in enumerate(rows, off + 1):
                 why = f"\n　　💬 {esc(reason[:90])}" if reason else ""
                 lines.append(f"{i}. {self._date(ts)} {_line_tag(line)}{_score(sc)} "
                              f'<a href="{esc(url)}">{esc(t[:90])}</a>\n　　{esc(co)}{_loc(loc)}{why}')
+                lid = db.job_id(uid)
+                low_btns.append({"text": f"▶{i}" if lid == open_id else str(i),
+                                 "callback_data": f"lo:o:{i}:{lid}:{page}:{qkey}"})
+                if lid == open_id:
+                    open_row = uid
         else:
             items = []
             for uid, e in pending.load(self.conn).items():
@@ -503,10 +513,18 @@ class Bot:
         pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
         head = f"{title}　共 {total} 筆" + (f"（第 {page + 1}／{pages} 頁）" if pages > 1 else "")
         if kind == "l" and page == 0:
-            head += "\n分數低於門檻、沒推送的職缺（保留一年）"
+            head += "\n分數低於門檻、沒推送的職缺（保留一年）。點編號可手動推送；LinkedIn 職缺可補內文重評"
         if kind == "q" and page == 0:
             head += f"\nLinkedIn 只有標題或沒評到分的職缺，等補內文後重評；超過 {config.PENDING_DAYS} 天列進日報 👀"
         kb = summary.job_keyboard(refs, marks) or {"inline_keyboard": []}
+        if kind == "l":
+            kb["inline_keyboard"] += [low_btns[j:j + summary.KB_COLS] for j in range(0, len(low_btns), summary.KB_COLS)]
+            if open_row:
+                cb = lambda act: f"lo:{act}::{open_id}:{page}:{qkey}"  # noqa: E731
+                acts = [{"text": "📤 推送", "callback_data": cb("p")}]
+                if open_row.startswith("linkedin:") and scoring.enabled():
+                    acts.append({"text": "🔄 補內文重評", "callback_data": cb("r")})
+                kb["inline_keyboard"] += [acts, [{"text": "✖ 收起", "callback_data": cb("c")}]]
         nav = []
         if page > 0:
             nav.append({"text": "◀ 上一頁", "callback_data": f"pg:{kind}:{page - 1}:{qkey}"})
@@ -653,6 +671,98 @@ class Bot:
                 telegram.send_document(name, data, f"{stats.EXPORTS[k][0]}（{n} 筆）", chat_id)
             except Exception as e:  # noqa: BLE001
                 telegram.send(f"{stats.EXPORTS[k][0]} 匯出失敗：{esc(e)}", chat_id)
+        return None
+
+    # ---------- 低分職缺救回 ----------
+    @staticmethod
+    def _low_job(row) -> Job:
+        uid, _ts, line, source, title, company, location, url, score, reason = row
+        j = Job(source or uid.split(":", 1)[0], uid.split(":", 1)[1], title or "", company or "", url or "",
+                location=location or "", line=line or "main")
+        j.score, j.reason = score, reason or ""
+        return j
+
+    def push_low(self, conn, row, chat_id) -> None:
+        """把低分職缺移進推送紀錄，發一張帶按鈕的職缺卡片。"""
+        j = self._low_job(row)
+        db.add_history(conn, [j])
+        db.del_low(conn, j.uid)
+        telegram.send("📤 <b>手動推送</b>\n\n" + summary.job_block(j, 1), chat_id,
+                      reply_markup=summary.job_keyboard([(1, db.job_id(j.uid))]))
+
+    def rescore_low(self, uid: str, chat_id) -> None:
+        """背景執行：補 LinkedIn 內文後重新評分（429 時可能要等幾分鐘）。"""
+        conn = db.connect()
+        try:
+            row = conn.execute(f"SELECT {db.LOW_COLS} FROM low_jobs WHERE uid=?", (uid,)).fetchone()
+            if not row:
+                return
+            j = self._low_job(row)
+            old = j.score
+            j.score = None
+            _ok, err = linkedin_detail.enrich([j], 1)
+            if not j.description:
+                telegram.send(f"🔄 {esc(j.title)}：抓不到 LinkedIn 內文（{esc(err or '職缺可能已關閉')}），沒有重評。"
+                              "稍後再試，或直接點開連結確認。", chat_id)
+                return
+            conn.execute("DELETE FROM scores WHERE uid=?", (uid,))
+            conn.commit()
+            _n, err = scoring.score_jobs([j], conn)
+            if j.score is None:
+                telegram.send(f"🔄 {esc(j.title)}：評分失敗（{esc(err)}）", chat_id)
+                return
+            db.update_low_score(conn, uid, j.score, j.reason)
+            floor = db.load_settings(conn)["score_min"]
+            verdict = "達到門檻" if j.score >= floor else "仍低於門檻"
+            old_txt = f"{old:.1f}" if old is not None else "未評分"
+            kb = {"inline_keyboard": [[{"text": "📤 推送", "callback_data": f"lo:p::{db.job_id(uid)}::"}]]}
+            telegram.send(f"🔄 <b>補內文重評</b>：{esc(j.title)}｜{esc(j.company)}\n"
+                          f"⭐ {old_txt} → {j.score:.1f}（{verdict} {floor:g}）\n💬 {esc(j.reason)}", chat_id, reply_markup=kb)
+        except Exception as e:  # noqa: BLE001
+            log.exception("重評失敗")
+            telegram.send(f"🔄 重評失敗：{esc(e)}", chat_id)
+        finally:
+            self.rescoring.discard(uid)
+            conn.close()
+
+    def low_action(self, cq: dict, val: str):
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        act, _n, lid, page, qkey = (val.split(":") + [""] * 5)[:5]
+        row = db.low_by_lid(self.conn, lid)
+        toast, open_id = "", None
+        if not row:
+            toast = "找不到這筆（可能已推送或超過一年已清除）"
+        elif act == "o":
+            open_id = lid
+            toast = f"{row[4]} — {row[5]}"
+        elif act == "p":
+            self.push_low(self.conn, row, chat_id)
+            toast = "📤 已推送，卡片在下方"
+        elif act == "r":
+            if row[0] in self.rescoring:
+                toast = "這筆正在重評中"
+            else:
+                self.rescoring.add(row[0])
+                threading.Thread(target=self.rescore_low, args=(row[0], chat_id), daemon=True).start()
+                toast = "🔄 補內文重評中，完成後通知（LinkedIn 擋的話可能要幾分鐘）"
+        telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text=toast[:200])
+        if not page.isdigit():  # 重評結果訊息上的按鈕：推送後拿掉按鈕
+            if act == "p" and row:
+                try:
+                    telegram.call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"],
+                                  reply_markup={"inline_keyboard": []})
+                except RuntimeError:
+                    pass
+            return None
+        query = (db.kv_get(self.conn, "page_query", {}) or {}).get(qkey, "") if qkey else ""
+        text, kb = self.page_view("l", query, int(page), qkey, open_id)
+        try:
+            telegram.call("editMessageText", chat_id=chat_id, message_id=msg["message_id"], text=text,
+                          parse_mode="HTML", disable_web_page_preview=True,
+                          reply_markup=kb or {"inline_keyboard": []})
+        except RuntimeError:
+            pass
         return None
 
     def cmd_page(self, chat_id, kind: str, query: str):
@@ -871,7 +981,6 @@ class Bot:
                 db.del_applied(self.conn, url)
                 status, toast = None, "已取消已投遞"
             else:
-                from .models import Job
                 mkey = process.merge_key(Job("x", "x", title or "", company or "", url))
                 db.add_applied(self.conn, url, mkey, f"{company}｜{title}")
                 status, toast = "applied", "✅ 已記錄投遞，之後再出現會標「已投過」，下架也會通知"
@@ -920,6 +1029,8 @@ class Bot:
             return self.page_turn(cq, val)
         if kind == "ap":
             return self.applied_action(cq, val)
+        if kind == "lo":
+            return self.low_action(cq, val)
         if kind == "int":
             telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
             which, _, key = val.partition(":")
