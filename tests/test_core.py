@@ -559,6 +559,7 @@ class PendingTest(unittest.TestCase):
         conn = db.connect()
         db.add_history(conn, [job(source_id="h2", description="d")])
         self.assertEqual(conn.execute("SELECT description FROM history WHERE uid='104:h2'").fetchone(), ("d",))
+        self.assertEqual(db.history_job(conn, db.job_id("104:h2"))[0], "104:h2")
 
 class ScoringTest(unittest.TestCase):
     def test_disabled_without_key(self):
@@ -659,6 +660,51 @@ class BotTest(unittest.TestCase):
         self.assertEqual(s["watch"][-1], {"ats": "lever", "slug": "certik", "name": "CertiK"})
         self.b.handle("42", "/applied https://jobs.lever.co/certik/abc CertiK Lead PM")
         self.assertEqual(db.list_applied(self.b.conn)[0][2], "CertiK Lead PM")
+
+    def test_job_buttons(self):
+        j1 = job(source_id="kb1", line="main", score=8, title="Head of Custody", company="Kbco",
+                 url="https://example.com/kb1")
+        j2 = job(source_id="kb2", line="main", score=7.5, title="PM", company="Other")
+        [m] = summary.build([j1, j2], db.load_settings(self.b.conn), {}, [])
+        self.assertIn("1. <b>Head of Custody</b>", m)
+        grid = m.kb["inline_keyboard"][0]
+        self.assertEqual([b["text"] for b in grid], ["1", "2"])
+        self.assertTrue(all(len(b["callback_data"].encode()) <= 64 for b in grid))
+        db.add_history(self.b.conn, [j1, j2])
+        calls = []
+        fake = lambda method, **k: calls.append((method, k)) or {}  # noqa: E731
+        msg = {"chat": {"id": 42}, "message_id": 5, "reply_markup": m.kb}
+
+        def tap(data):
+            self.b.handle_callback({"id": "x", "data": data, "message": msg})
+            for method, k in calls:
+                if method == "editMessageReplyMarkup":
+                    msg["reply_markup"] = k["reply_markup"]
+            return calls[-2][1].get("text", "") if calls[-1][0] == "editMessageReplyMarkup" else calls[-1][1].get("text", "")
+
+        jid = db.job_id(j1.uid)
+        with mock.patch.object(self.bot_mod.telegram, "call", fake), \
+             mock.patch.object(self.bot_mod, "find_board", return_value=None):
+            self.assertIn("Head of Custody", tap(grid[0]["callback_data"]))  # 展開
+            rows = msg["reply_markup"]["inline_keyboard"]
+            self.assertEqual(rows[0][0]["text"], "▶1")
+            self.assertEqual(len(rows), 4)
+            tap(f"j:a:{jid}")  # 已投遞
+            self.assertEqual(db.list_applied(self.b.conn)[0][:1], ("https://example.com/kb1",))
+            self.assertEqual(msg["reply_markup"]["inline_keyboard"], [[
+                {"text": "1✅", "callback_data": f"j:o:1:{jid}"},
+                {"text": "2", "callback_data": f"j:o:2:{db.job_id(j2.uid)}"}]])
+            tap(f"j:a:{jid}")  # 再點：取消
+            self.assertNotIn("https://example.com/kb1", [r[0] for r in db.list_applied(self.b.conn)])
+            tap(f"j:x:{jid}")
+            tap(f"j:i:{jid}")
+            self.assertIn("找不到", tap("j:o:9:deadbeef00"))
+        s = db.load_settings(self.b.conn)
+        self.assertIn("Kbco", s["exclude"])
+        self.assertIn("Kbco", s["interests"]["companies"])
+        self.assertEqual(db.statuses(self.b.conn, [jid]), {jid: "interest"})
+        db.add_history(self.b.conn, [j1])  # 再推送一次：狀態保留
+        self.assertEqual(db.statuses(self.b.conn, [jid]), {jid: "interest"})
 
     def test_add_interested(self):
         b = self.bot_mod

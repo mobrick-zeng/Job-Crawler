@@ -161,7 +161,7 @@ def run_daily(args, settings, conn, today) -> int:
             print(m, "\n" + "=" * 40)
         return 0
     for m in msgs:
-        telegram.send(m)
+        telegram.send(m, reply_markup=m.kb) if m.kb else telegram.send(m)
     shown = sorted(kept, key=lambda j: -(j.score or 5))[: settings.get("max_items", 40)]
     db.mark_seen(conn, _keys(shown) + _keys(low))
     db.add_history(conn, shown + expired)
@@ -188,7 +188,7 @@ def run_ats(args, settings, conn, today) -> int:
         return 0
     db.kv_set(conn, "ats_errors", errors)
     for m in msgs:
-        telegram.send(m)
+        telegram.send(m, reply_markup=m.kb) if m.kb else telegram.send(m)
     db.mark_seen(conn, _keys(kept) + _keys(low))
     db.add_history(conn, kept)
     db.add_low(conn, low)

@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, process, scoring, telegram
+from . import config, db, process, scoring, summary, telegram
 from .sources import LABELS, SOURCES
 from .sources.ats import LABELS as ATS_LABELS, fetch_board, find_board, parse_watch_arg
 from .telegram import esc
@@ -42,6 +42,7 @@ HELP = """<b>📖 指令說明</b>
 
 <b>💡 關注</b>　<code>/add_interested Acme</code>　/interested
 <b>📋 紀錄</b>　<code>/applied 網址 備註</code>　<code>/history custody</code>
+<b>🔘 日報按鈕</b>　點職缺編號 → ✅已投 🙈不要 💡關注 🚫排除
 <b>📝 評分規則</b>　/profile 查看；傳 .md 檔更新
 <code>/profile undo</code> 還原
 
@@ -103,6 +104,13 @@ LinkedIn 支援 AND／OR／引號
 <code>/applied del 職缺網址</code>
 /history — 最近 20 筆推送（保留一年）
 <code>/history custody</code> — 搜尋職稱／公司／地點
+
+<b>🔘 日報職缺按鈕</b>
+每則日報下方有職缺編號，點編號展開操作：
+✅ 已投遞 — 記入 /applied，之後再出現標「已投過」（再點取消）
+🙈 不要 — 只做標記（再點取消）
+💡 關注公司 — 加入關注企業，並找官網職缺頁
+🚫 排除公司 — 公司名加入排除字（/exclude del 還原）
 
 <b>📝 評分規則</b>
 /profile — 查看
@@ -585,11 +593,76 @@ class Bot:
             {"text": ("✅ " if s.get(k, True) else "⬜ ") + LABELS[k], "callback_data": f"src:{k}"}
             for k in row] for row in rows]}
 
+    def job_action(self, cq: dict, val: str):
+        """日報職缺按鈕：o 展開、c 收起、a 已投遞、s 不要、i 關注公司、x 排除公司。"""
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        act, _, rest = val.partition(":")
+        jid = rest.rsplit(":", 1)[-1]
+        refs = []  # 從原本的按鈕還原這則訊息有哪些職缺
+        for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []):
+            for b in row:
+                parts = (b.get("callback_data") or "").split(":")
+                if parts[:2] == ["j", "o"] and len(parts) == 4 and parts[2].isdigit():
+                    refs.append((int(parts[2]), parts[3]))
+        row = db.history_job(self.conn, jid)
+        if not row:
+            return telegram.call("answerCallbackQuery", callback_query_id=cq["id"],
+                                 text="找不到這筆職缺（推送紀錄只保留一年）", show_alert=True)
+        uid, title, company, url, status = row
+        toast, open_jid, follow = "", None, None
+        if act == "o":
+            open_jid = jid
+            toast = f"{title} — {company}"
+        elif act == "a":
+            if status == "applied":
+                db.del_applied(self.conn, url)
+                status, toast = None, "已取消已投遞"
+            else:
+                from .models import Job
+                mkey = process.merge_key(Job("x", "x", title or "", company or "", url))
+                db.add_applied(self.conn, url, mkey, f"{company}｜{title}")
+                status, toast = "applied", "✅ 已記錄投遞，之後再出現會標「已投過」，下架也會通知"
+        elif act == "s":
+            status = None if status == "skip" else "skip"
+            toast = "已取消" if status is None else "🙈 已標記不要"
+        elif act in ("i", "x"):
+            if not company:
+                return telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text="這筆職缺沒有公司名稱")
+            if act == "i":
+                added = self.add_interests("c", [company])
+                status = "interest"
+                toast = f"💡 已關注 {company}（/interested del {company} 可移除）"
+                if added:
+                    follow = company
+            else:
+                s = self.s
+                if company.lower() not in (y.lower() for y in s["exclude"]):
+                    s["exclude"].append(company)
+                    self.save(s)
+                status = "exclude"
+                toast = f"🚫 已排除 {company}（/exclude del {company} 可還原）"
+        if act in ("a", "s", "i", "x"):
+            db.set_status(self.conn, jid, status)
+        telegram.call("answerCallbackQuery", callback_query_id=cq["id"], text=toast[:200])
+        if refs:
+            kb = summary.job_keyboard(refs, db.statuses(self.conn, [j for _n, j in refs]), open_jid,
+                                      {"status": status, "company": company})
+            try:
+                telegram.call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"], reply_markup=kb)
+            except RuntimeError:
+                pass
+        if follow:
+            self.suggest_watch(chat_id, follow)
+        return None
+
     def handle_callback(self, cq: dict):
         kind, _, val = (cq.get("data") or "").partition(":")
         msg = cq.get("message") or {}
         chat_id = (msg.get("chat") or {}).get("id")
         kb = None
+        if kind == "j":
+            return self.job_action(cq, val)
         if kind == "int":
             telegram.call("answerCallbackQuery", callback_query_id=cq["id"])
             which, _, key = val.partition(":")

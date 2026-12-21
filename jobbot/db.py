@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sqlite3
 import time
@@ -42,10 +43,20 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(config.DB_PATH, timeout=30)
     conn.executescript(SCHEMA)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(history)")}
-    if "description" not in cols:  # 舊資料庫：推送紀錄補上內文欄位
-        conn.execute("ALTER TABLE history ADD COLUMN description TEXT")
-        conn.commit()
+    for col in ("description", "jid", "status"):  # 舊資料庫：推送紀錄補上新欄位
+        if col not in cols:
+            conn.execute(f"ALTER TABLE history ADD COLUMN {col} TEXT")
+    if "jid" not in cols:
+        rows = conn.execute("SELECT uid FROM history").fetchall()
+        conn.executemany("UPDATE history SET jid=? WHERE uid=?", [(job_id(u), u) for (u,) in rows])
+    conn.execute("CREATE INDEX IF NOT EXISTS history_jid ON history(jid)")
+    conn.commit()
     return conn
+
+
+def job_id(uid: str) -> str:
+    """職缺的短代號（Telegram 按鈕資料上限 64 bytes，放不下完整 uid）。"""
+    return hashlib.sha1(uid.encode()).hexdigest()[:10]
 
 
 def kv_get(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
@@ -163,11 +174,15 @@ def clear_scores(conn) -> int:
 # ---------- 推送紀錄 ----------
 def add_history(conn, jobs) -> None:
     now = int(time.time())
+    # 再次推送同一職缺時更新內容，但保留按鈕標記的狀態（已投／不要…）
     conn.executemany(
-        "INSERT OR REPLACE INTO history(uid, ts, line, source, title, company, location, url, score, reason, "
-        "description) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO history(uid, ts, line, source, title, company, location, url, score, reason, description, jid) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET ts=excluded.ts, line=excluded.line, "
+        "source=excluded.source, title=excluded.title, company=excluded.company, location=excluded.location, "
+        "url=excluded.url, score=excluded.score, reason=excluded.reason, description=excluded.description, "
+        "jid=excluded.jid",
         [(j.uid, now, j.line, j.source, j.title, j.company, j.location, j.url, j.score, j.reason,
-          (j.description or "")[:HISTORY_DESC_MAX] or None) for j in jobs],
+          (j.description or "")[:HISTORY_DESC_MAX] or None, job_id(j.uid)) for j in jobs],
     )
     conn.commit()
 
@@ -181,6 +196,24 @@ def add_low(conn, jobs) -> None:
         [(j.uid, now, j.line, j.source, j.title, j.company, j.location, j.url, j.score, j.reason) for j in jobs],
     )
     conn.commit()
+
+
+def history_job(conn, jid: str):
+    """依短代號找推送過的職缺：(uid, title, company, url, status)"""
+    return conn.execute("SELECT uid, title, company, url, status FROM history WHERE jid=?", (jid,)).fetchone()
+
+
+def set_status(conn, jid: str, status: str | None) -> None:
+    conn.execute("UPDATE history SET status=? WHERE jid=?", (status, jid))
+    conn.commit()
+
+
+def statuses(conn, jids: Iterable[str]) -> dict[str, str]:
+    jids = list(jids)
+    if not jids:
+        return {}
+    q = ",".join("?" * len(jids))
+    return dict(conn.execute(f"SELECT jid, status FROM history WHERE jid IN ({q}) AND status IS NOT NULL", jids))
 
 
 def search_history(conn, query: str = "", limit: int = 20) -> list[tuple]:

@@ -40,16 +40,23 @@ def send(text: str, chat_id: str | int | None = None, **extra):
 
 def split_blocks(blocks: list[str], limit: int = MAX_LEN - 96) -> list[str]:
     """把多個區塊組成數則訊息，每則不超過長度上限，區塊不會被切開。"""
-    msgs, cur = [], ""
-    for b in blocks:
+    return [text for text, _refs in split_groups([(b, None) for b in blocks], limit)]
+
+
+def split_groups(blocks: list[tuple], limit: int = MAX_LEN - 96) -> list[tuple[str, list]]:
+    """同 split_blocks，但每個區塊可附帶一個 ref（例如職缺代號），回傳 [(訊息, 這則包含的 refs)]。"""
+    msgs, cur, refs = [], "", []
+    for b, ref in blocks:
         if len(b) > limit:
             b = b[:limit]
         if cur and len(cur) + len(b) + 2 > limit:
-            msgs.append(cur)
-            cur = ""
+            msgs.append((cur, refs))
+            cur, refs = "", []
         cur = f"{cur}\n\n{b}" if cur else b
+        if ref is not None:
+            refs.append(ref)
     if cur:
-        msgs.append(cur)
+        msgs.append((cur, refs))
     return msgs
 
 
