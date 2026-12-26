@@ -16,7 +16,7 @@ import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, notify, pending, process, salary, scoring, summary
+from . import config, db, logsetup, notify, pending, process, salary, scoring, summary
 from .models import Job
 from .sources import SOURCES, ats, linkedin_detail, linkedin_email
 
@@ -42,7 +42,7 @@ def collect(settings: dict, conn, only: str | None, force: bool, dry: bool):
                 jobs, partial = fn(settings)
         except Exception as e:  # noqa: BLE001
             log.exception("%s 失敗", src)
-            jobs, partial = [], [f"{type(e).__name__}: {e}"]
+            jobs, partial = [], [f"{type(e).__name__}: {logsetup.redact(e)}"]
         for j in jobs:
             all_jobs.setdefault(j.uid, j)
         log.info("%s：取得 %d 筆，錯誤 %d", src, len(jobs), len(partial))
@@ -207,7 +207,7 @@ def main(argv=None) -> int:
     ap.add_argument("--source", choices=list(SOURCES))
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logsetup.setup()
 
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock = open(config.DB_PATH.parent / "run.lock", "w")

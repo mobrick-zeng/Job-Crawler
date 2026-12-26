@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config, db, notify, pending, process, scoring, slack, stats, summary, telegram
+from . import config, db, logsetup, notify, pending, process, scoring, slack, stats, summary, telegram
 from .chat import TgChat, TgClick
 from .sources import LABELS, SOURCES
 from .models import Job
@@ -1219,7 +1219,7 @@ class Bot:
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logsetup.setup()
     if not (config.TG_BOT_TOKEN or slack.enabled()):
         sys.exit("請在 .env 設定 TG_BOT_TOKEN，或 Slack 的 SLACK_BOT_TOKEN、SLACK_APP_TOKEN、SLACK_USER_ID")
     Bot().run_forever()

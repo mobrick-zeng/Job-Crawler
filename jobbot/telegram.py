@@ -7,6 +7,7 @@ import logging
 import requests
 
 from . import config
+from .logsetup import redact
 
 log = logging.getLogger(__name__)
 MAX_LEN = 4096
@@ -16,11 +17,19 @@ def esc(s) -> str:
     return html.escape(str(s or ""), quote=True)
 
 
+def _http(verb: str, url: str, **kw) -> requests.Response:
+    """連線錯誤的訊息裡有含 token 的網址：遮掉後重新拋出，不留原本的例外鏈"""
+    try:
+        return requests.request(verb, url, **kw)
+    except requests.RequestException as e:
+        raise RuntimeError(f"Telegram 連線失敗：{type(e).__name__}: {redact(e)}") from None
+
+
 def call(method: str, _timeout: int = 30, **params):
     if not config.TG_BOT_TOKEN:
         raise RuntimeError("未設定 TG_BOT_TOKEN")
     url = f"https://api.telegram.org/bot{config.TG_BOT_TOKEN}/{method}"
-    r = requests.post(url, json=params, timeout=_timeout)
+    r = _http("POST", url, json=params, timeout=_timeout)
     data = r.json()
     if not data.get("ok"):
         raise RuntimeError(f"Telegram {method} 失敗：{data.get('description')}")
@@ -43,7 +52,7 @@ def send_document(filename: str, data: bytes, caption: str = "", chat_id: str | 
     if not config.TG_BOT_TOKEN:
         raise RuntimeError("未設定 TG_BOT_TOKEN")
     url = f"https://api.telegram.org/bot{config.TG_BOT_TOKEN}/sendDocument"
-    r = requests.post(url, data={"chat_id": chat_id or config.TG_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
+    r = _http("POST", url, data={"chat_id": chat_id or config.TG_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
                       files={"document": (filename, data, "text/csv")}, timeout=120)
     res = r.json()
     if not res.get("ok"):
@@ -79,8 +88,9 @@ def download(file_id: str, max_bytes: int) -> bytes:
     if info.get("file_size", 0) > max_bytes:
         raise ValueError(f"檔案太大（上限 {max_bytes // 1024} KB）")
     url = f"https://api.telegram.org/file/bot{config.TG_BOT_TOKEN}/{info['file_path']}"
-    r = requests.get(url, timeout=30)
-    r.raise_for_status()
+    r = _http("GET", url, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"Telegram 檔案下載失敗：HTTP {r.status_code}")
     if len(r.content) > max_bytes:
         raise ValueError(f"檔案太大（上限 {max_bytes // 1024} KB）")
     return r.content

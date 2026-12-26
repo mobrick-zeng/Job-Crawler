@@ -1138,5 +1138,47 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class RedactTest(unittest.TestCase):
+    TOKEN = "123456789:AAH" + "x" * 32
+
+    def test_connection_error_hides_token(self):
+        import io
+        import logging
+        import requests
+        from jobbot import logsetup, telegram
+        err = requests.ConnectionError(f"HTTPSConnectionPool: Max retries exceeded with url: /bot{self.TOKEN}/getUpdates")
+        with mock.patch.object(config, "TG_BOT_TOKEN", self.TOKEN), \
+             mock.patch.object(telegram.requests, "request", side_effect=err):
+            with self.assertRaises(RuntimeError) as cm:
+                telegram.call("getUpdates")
+        msg = str(cm.exception)
+        self.assertNotIn(self.TOKEN, msg)
+        self.assertNotIn("AAHxxxx", msg)
+        self.assertIn("***", msg)
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertTrue(cm.exception.__suppress_context__)
+        # 日誌輸出（含 traceback）也遮
+        buf = io.StringIO()
+        h = logging.StreamHandler(buf)
+        h.setFormatter(logsetup.RedactingFormatter("%(message)s"))
+        lg = logging.getLogger("redact-test")
+        lg.addHandler(h)
+        lg.propagate = False
+        try:
+            raise ValueError(f"https://api.telegram.org/bot{self.TOKEN}/x")
+        except ValueError:
+            lg.exception("失敗 %s", self.TOKEN)
+        out = buf.getvalue()
+        self.assertNotIn(self.TOKEN, out)
+        self.assertIn("失敗 ***", out)
+        self.assertIn("bot***/x", out)
+
+    def test_redact_patterns(self):
+        from jobbot.logsetup import redact
+        for secret in ("xoxb-1111-2222-abcdefghij", "xapp-1-A111-222-abcdef0123", "sk-ant-api03-abcdefghijklmnop"):
+            self.assertEqual(redact(f"k={secret} end"), "k=*** end")
+        self.assertEqual(redact("一般訊息 12345"), "一般訊息 12345")
+
+
 if __name__ == "__main__":
     unittest.main()
