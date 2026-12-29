@@ -121,6 +121,8 @@ cd ~/job-alert-bot
 - **設定立即生效**：設定類指令的修改馬上存進資料庫，下一次執行就套用，不必重啟。
 - **`/now` 和 `/check`**：bot 會先回「🔎 開始…」，結果完成後另外推送（日報約 3–10 分鐘）。如果已有抓取程序在跑，會回覆「執行中，請稍後再試」，同一時間只跑一個。
 - **打錯指令**：bot 會提示你用 `/help`。
+- **一次貼多行指令**：每一行都以 `/` 開頭時，bot 會逐行執行（最多 20 行），每行各回一次。`/profile set` 例外，因為它本來就要多行。某一行執行出錯時，bot 會回報是第幾行，其他行照常執行。
+- **有一行不像指令時**：例如漏了斜線，整則訊息會當成第一行的指令。清單型設定（`/kw`、`/region`、`/exclude` 等）會把每一行當成一項加進去，加錯了用 `del` 移除。`/label`、`/applied`、`/salary`、`/now`、`/watch add` 只接受一行，參數有換行時不執行，並提醒你檢查後面幾行。
 
 ### 按鈕與檔案
 
@@ -326,7 +328,7 @@ cd ~/job-alert-bot && git pull && .venv/bin/pip install -q -r requirements.txt &
 
 ### 6. 開始使用
 
-重啟服務後，`journalctl -u job-alert-bot` 會看到「Slack Socket Mode 已連線」。在 Slack 左側「Apps」找到 Job Alert，打開「Messages」分頁，傳 `help` 確認有回應。token 外洩時，到 App 設定頁重新產生（Bot Token 用「Install App」→「Reinstall」，App-Level Token 刪掉重建），再更新 `.env` 並重啟服務。
+重啟服務後，`journalctl -u job-alert-bot` 會看到「Slack Socket Mode 已連線」。在 Slack 左側「Apps」找到 Job Alert，打開「Messages」分頁，傳 `help` 確認有回應。指令不用加斜線；一次貼多行時，每一行開頭都是指令（例如 `region add Fiji`）就會逐行執行，`profile set` 除外。token 外洩時，到 App 設定頁重新產生（Bot Token 用「Install App」→「Reinstall」，App-Level Token 刪掉重建），再更新 `.env` 並重啟服務。
 
 ## 已知限制
 
