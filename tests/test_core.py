@@ -834,6 +834,34 @@ class BotTest(unittest.TestCase):
         db.add_history(self.b.conn, [j1])  # 再推送一次：狀態保留
         self.assertEqual(db.statuses(self.b.conn, [jid]), {jid: "interest"})
 
+    def test_multiline_commands(self):
+        s = self.b.s
+        old_score = s.get("score_min")
+        s["exclude"] = []
+        self.b.save(s)
+        sent = []
+        fake_send = lambda t, c=None, **k: sent.append(t)  # noqa: E731
+        with mock.patch.object(self.bot_mod.telegram, "send", fake_send):
+            self.b.handle("42", "/exclude add 外包公司A\n\n/exclude add 外包公司B\n/score 7")
+            self.assertEqual(self.b.s["exclude"], ["外包公司A", "外包公司B"])
+            self.assertEqual(self.b.s["score_min"], 7)
+            self.assertEqual(len(sent), 3)
+            # 有一行不是 / 開頭：照舊當成一則指令（換行當清單分隔）
+            self.b.handle("42", "/exclude add 外包公司C\n外包公司D")
+            self.assertIn("外包公司D", self.b.s["exclude"])
+            # /profile set 不拆
+            with mock.patch.object(self.b, "cmd_profile") as prof:
+                self.b.handle("42", "/profile set\n/kw 不該執行")
+                prof.assert_called_once()
+            sent.clear()
+            self.b.handle("42", "\n".join(["/settings"] * 22))
+            self.assertEqual(len(sent), 21)
+            self.assertIn("最多執行 20 行", sent[-1])
+        s = self.b.s
+        s["exclude"] = []
+        s["score_min"] = old_score
+        self.b.save(s)
+
     def test_top(self):
         conn = self.b.conn
         conn.execute("DELETE FROM history")

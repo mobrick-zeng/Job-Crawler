@@ -150,8 +150,11 @@ LinkedIn 支援 AND／OR／引號
 <code>/label backup 🏠 台灣</code> — 兩條線的標題
 /now — 立即產生日報
 <code>/now force</code> — 連 LinkedIn 也強制抓（忽略 20 小時間隔）
-/help — 精簡版說明"""
+/help — 精簡版說明
+一則訊息可貼多行指令（每行都以 / 開頭），會逐行執行，最多 20 行"""
 
+
+MULTI_MAX = 20  # 一則訊息最多拆成幾行指令
 
 SLACK_NOTE = "<i>Slack：指令不用加斜線，直接私訊例如 kw main add custody；按鈕操作與 Telegram 相同。</i>\n\n"
 
@@ -865,6 +868,15 @@ class Bot:
     def handle(self, chat, text: str):
         if not hasattr(chat, "send"):  # 相容：直接給 Telegram chat id
             chat = TgChat(chat)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if (len(lines) > 1 and all(ln.startswith("/") for ln in lines)
+                and not re.match(r"/profile(@\S+)?\s+set\b", lines[0], re.I)):
+            # 一次貼多行指令：逐行執行（/profile set 本來就要多行，不拆）
+            for ln in lines[:MULTI_MAX]:
+                self.handle(chat, ln)
+            if len(lines) > MULTI_MAX:
+                chat.send(f"一次最多執行 {MULTI_MAX} 行指令，後面 {len(lines) - MULTI_MAX} 行沒有執行。")
+            return None
         m = re.match(r"\s*(\S+)[ \t]*(.*)", text, re.S)
         cmd, arg = (m.group(1), m.group(2)) if m else ("", "")
         cmd = cmd.split("@")[0].lower().lstrip("/")
