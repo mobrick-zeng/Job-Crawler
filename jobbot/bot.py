@@ -151,10 +151,17 @@ LinkedIn 支援 AND／OR／引號
 /now — 立即產生日報
 <code>/now force</code> — 連 LinkedIn 也強制抓（忽略 20 小時間隔）
 /help — 精簡版說明
-一則訊息可貼多行指令（每行都以 / 開頭），會逐行執行，最多 20 行"""
+一則訊息可貼多行指令（每行都以 / 開頭；Slack 每行開頭是指令即可），會逐行執行，最多 20 行；某一行出錯會回報是第幾行，其他行照常執行"""
 
 
 MULTI_MAX = 20  # 一則訊息最多拆成幾行指令
+# 認得的指令（Slack 多行訊息判斷用；新增指令時一併加上）
+KNOWN_CMDS = {
+    "help", "help_all", "helpall", "start", "settings", "kw", "region", "level", "exclude", "conflict",
+    "salary", "watch", "applied", "profile", "history", "search", "top", "stats", "export", "low", "queue",
+    "add_interested", "addinterested", "interest", "interested", "score", "sources", "time", "max", "label",
+    "now", "check",
+}
 
 SLACK_NOTE = "<i>Slack：指令不用加斜線，直接私訊例如 kw main add custody；按鈕操作與 Telegram 相同。</i>\n\n"
 
@@ -869,14 +876,36 @@ class Bot:
         if not hasattr(chat, "send"):  # 相容：直接給 Telegram chat id
             chat = TgChat(chat)
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        if (len(lines) > 1 and all(ln.startswith("/") for ln in lines)
-                and not re.match(r"/profile(@\S+)?\s+set\b", lines[0], re.I)):
-            # 一次貼多行指令：逐行執行（/profile set 本來就要多行，不拆）
-            for ln in lines[:MULTI_MAX]:
-                self.handle(chat, ln)
+        if self._is_multi(chat, lines):
+            # 一次貼多行指令：逐行執行，某一行出錯不影響其他行
+            for i, ln in enumerate(lines[:MULTI_MAX], 1):
+                try:
+                    self._handle_one(chat, ln)
+                except Exception:
+                    log.exception("多行指令第 %d 行失敗", i)
+                    try:
+                        chat.send(f"第 {i} 行執行失敗：<code>{esc(ln[:200])}</code>")
+                    except Exception:
+                        log.exception("回報失敗")
             if len(lines) > MULTI_MAX:
                 chat.send(f"一次最多執行 {MULTI_MAX} 行指令，後面 {len(lines) - MULTI_MAX} 行沒有執行。")
             return None
+        return self._handle_one(chat, text)
+
+    @staticmethod
+    def _is_multi(chat, lines: list[str]) -> bool:
+        """多行且每行都是指令：Telegram 看是否 / 開頭；Slack 不用斜線，看第一個字是不是已知指令。
+        /profile set 本來就要多行，不拆（有沒有斜線都算）。"""
+        if len(lines) < 2:
+            return False
+        words = [ln.split(None, 1)[0].split("@")[0].lstrip("/").lower() for ln in lines]
+        if any(w == "profile" and re.match(r"/?\S+\s+set\b", ln, re.I) for w, ln in zip(words, lines)):
+            return False
+        if chat.platform == "slack":
+            return all(w in KNOWN_CMDS for w in words)
+        return all(ln.startswith("/") for ln in lines)
+
+    def _handle_one(self, chat, text: str):
         m = re.match(r"\s*(\S+)[ \t]*(.*)", text, re.S)
         cmd, arg = (m.group(1), m.group(2)) if m else ("", "")
         cmd = cmd.split("@")[0].lower().lstrip("/")

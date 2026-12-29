@@ -630,6 +630,31 @@ class SlackTest(unittest.TestCase):
         self.b.dispatch(("slack", *ev("help")))
         self.assertIn("指令不用加斜線", self.fake.last("chat_postMessage")["blocks"][0]["text"]["text"])
 
+    def test_multiline_slack(self):
+        ev = lambda text: ("events_api", {"event": {  # noqa: E731
+            "type": "message", "channel_type": "im", "channel": "D1", "user": "U1", "text": text}})
+        conn = self.b.conn
+        posts = lambda: [c for c in self.fake.calls if c[0] == "chat_postMessage"]  # noqa: E731
+        n = len(posts())
+        self.b.dispatch(("slack", *ev("region add Brunei\n/region add Fiji\nlevel add Staff")))
+        st = db.load_settings(conn)
+        self.assertIn("Brunei", st["main"]["regions"])
+        self.assertIn("Fiji", st["main"]["regions"])
+        self.assertIn("Staff", st["backup"]["levels"])
+        self.assertEqual(len(posts()) - n, 3)
+        # 第二行不是已知指令：照舊當成一則（換行當清單分隔）
+        self.b.dispatch(("slack", *ev("region add Nauru\nTuvalu")))
+        self.assertIn("Tuvalu", db.load_settings(conn)["main"]["regions"])
+        # profile set 不拆（不加斜線也認得）
+        with mock.patch.object(self.b, "cmd_profile") as prof:
+            self.b.dispatch(("slack", *ev("profile set\nkw main add x")))
+            prof.assert_called_once()
+        s = db.load_settings(conn)
+        for r in ("Brunei", "Fiji", "Nauru", "Tuvalu"):
+            s["main"]["regions"].remove(r)
+        s["backup"]["levels"].remove("Staff")
+        self.b.save(s)
+
     def test_buttons_and_memo_modal(self):
         conn = self.b.conn
         j = job(source_id="sl1", line="main", score=8, title="Custody Lead", company="Slackco", url="https://s/1")
@@ -857,10 +882,27 @@ class BotTest(unittest.TestCase):
             self.b.handle("42", "\n".join(["/settings"] * 22))
             self.assertEqual(len(sent), 21)
             self.assertIn("最多執行 20 行", sent[-1])
+            # 某一行程式出錯：回報是哪一行，其他行照常執行
+            sent.clear()
+            with mock.patch.object(self.b, "cmd_stats", side_effect=RuntimeError("boom")):
+                self.b.handle("42", "/exclude add 外包公司E\n/stats\n/exclude add 外包公司F")
+            self.assertIn("外包公司F", self.b.s["exclude"])
+            self.assertTrue(any("第 2 行執行失敗" in t and "/stats" in t for t in sent))
         s = self.b.s
         s["exclude"] = []
         s["score_min"] = old_score
         self.b.save(s)
+
+    def test_known_cmds_cover_dispatch(self):
+        import inspect
+        import re as _re
+        src = inspect.getsource(self.bot_mod.Bot._handle_one)
+        used = set()
+        for grp in _re.findall(r"if cmd (?:==|in) (\([^)]*\)|\"[a-z_]+\")", src):
+            used |= set(_re.findall(r'"([a-z_]+)"', grp))
+        used |= set(self.bot_mod.LIST_SETTINGS)
+        used |= {c for c, _ in self.bot_mod.COMMANDS}
+        self.assertEqual(used - self.bot_mod.KNOWN_CMDS, set())
 
     def test_top(self):
         conn = self.b.conn
