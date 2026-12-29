@@ -151,10 +151,14 @@ LinkedIn 支援 AND／OR／引號
 /now — 立即產生日報
 <code>/now force</code> — 連 LinkedIn 也強制抓（忽略 20 小時間隔）
 /help — 精簡版說明
-一則訊息可貼多行指令（每行都以 / 開頭；Slack 每行開頭是指令即可），會逐行執行，最多 20 行；某一行出錯會回報是第幾行，其他行照常執行"""
+一則訊息可貼多行指令（每行都以 / 開頭；Slack 每行開頭是指令即可），會逐行執行，最多 20 行；某一行出錯會回報是第幾行，其他行照常執行
+有一行不像指令時，整則當成一個指令：清單型設定會把每行當成一項；/label、/applied、/salary、/now、/watch add 只接受一行，會提醒你檢查、不執行"""
 
 
 MULTI_MAX = 20  # 一則訊息最多拆成幾行指令
+# 只接受一行參數的指令：參數有換行多半是多行指令裡某一行打錯，後面幾行混了進來
+SINGLE_LINE_CMDS = {"label", "applied", "salary", "now"}
+ONE_LINE_MSG = "這個指令一次只接受一行，請檢查後面幾行的指令（沒有執行）"
 # 認得的指令（Slack 多行訊息判斷用；新增指令時一併加上）
 KNOWN_CMDS = {
     "help", "help_all", "helpall", "start", "settings", "kw", "region", "level", "exclude", "conflict",
@@ -347,6 +351,8 @@ class Bot:
             return (f"<b>監看中的官方職缺頁</b>（每 {s['watch_hours']} 小時）\n" + "\n".join(lines)
                     + f"\n標題過濾字：{esc('、'.join(s['watch_filter']) or '（不過濾）')}")
         if sub == "add":
+            if "\n" in rest.strip():  # 監看名稱不會有換行；filter 是清單，可以換行
+                return ONE_LINE_MSG
             target, _, name = rest.strip().partition(" ")
             parsed = parse_watch_arg(target if target.startswith("http") else rest)
             if not parsed:
@@ -911,6 +917,8 @@ class Bot:
         cmd = cmd.split("@")[0].lower().lstrip("/")
         arg = arg.strip()
         reply = lambda t, **k: chat.send(t, **k)  # noqa: E731
+        if cmd in SINGLE_LINE_CMDS and "\n" in arg:
+            return reply(ONE_LINE_MSG)
 
         note = SLACK_NOTE if chat.platform == "slack" else ""
         if cmd in ("help_all", "helpall") or (cmd == "help" and arg.lower() in ("all", "full")):

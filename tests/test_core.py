@@ -893,6 +893,37 @@ class BotTest(unittest.TestCase):
         s["score_min"] = old_score
         self.b.save(s)
 
+    def test_watch_add_rejects_newlines(self):
+        before = list(self.b.s["watch"])
+        sent = []
+        with mock.patch.object(self.bot_mod.telegram, "send", lambda t, c=None, **k: sent.append(t)), \
+             mock.patch.object(self.bot_mod, "fetch_board") as fetch:
+            # 第二行漏了斜線：整則當成 /watch add，名稱混進下一行
+            self.b.handle("42", "/watch add https://jobs.lever.co/acme Acme\nregion add Laos")
+            fetch.assert_not_called()
+        self.assertIn("一次只接受一行", sent[-1])
+        self.assertEqual(self.b.s["watch"], before)
+
+    def test_single_line_cmds(self):
+        labels = dict(self.b.s["labels"])
+        sent = []
+        with mock.patch.object(self.bot_mod.telegram, "send", lambda t, c=None, **k: sent.append(t)), \
+             mock.patch.object(self.b, "start_run") as run:
+            for text in ("/label main 新標題\nregion add Laos", "/applied https://x/1\nregion add Laos",
+                         "/salary unknown off\nregion add Laos", "/now force\nregion add Laos"):
+                self.b.handle("42", text)
+                self.assertIn("一次只接受一行", sent[-1], text)
+            run.assert_not_called()
+        self.assertEqual(self.b.s["labels"], labels)
+        self.assertIsNone(self.conn_applied("https://x/1"))
+        # watch filter 是清單，換行照舊當多項
+        self.b.handle("42", "/watch filter add zzq1\nzzq2")
+        self.assertTrue({"zzq1", "zzq2"} <= set(self.b.s["watch_filter"]))
+        self.b.handle("42", "/watch filter del zzq1, zzq2")
+
+    def conn_applied(self, url):
+        return self.b.conn.execute("SELECT 1 FROM applied WHERE url LIKE ?", (url + "%",)).fetchone()
+
     def test_known_cmds_cover_dispatch(self):
         import inspect
         import re as _re
